@@ -1,6 +1,7 @@
-# Lints what hosts and Grafana take from this repository. Hosts import
+# Checks what hosts and Grafana take from this repository. Hosts import
 # alloy/modules/ straight from a branch (main, or a feature branch on trial),
-# so a module that does not load breaks their configuration at the next pull.
+# so a module that does not load breaks their configuration at the next pull,
+# and one that loads but drops or misroutes data does so just as quickly.
 name: Lint
 
 on:
@@ -21,14 +22,24 @@ defaults:
 
 jobs:
   alloy:
-    name: Alloy modules
+    name: Alloy modules (${{ matrix.alloy }})
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      # One version failing says nothing about the other.
+      fail-fast: false
+      matrix:
+        # The oldest and the newest Alloy the modules have to work on. sha256 is
+        # that of alloy-linux-amd64.zip, from the release's SHA256SUMS.
+        include:
+          - alloy: v1.19.2
+            sha256: 3694ea4e1044b367e1c21ffe28117f209c5989fa5e604d000321809f871ab701
+          - alloy: v1.23.0
+            sha256: 4f29754be839b01d336fc5cc1432a78f8e8c1dc6b827cc92d9f5adfcea5a7863
     env:
-      ALLOY_VERSION: v1.19.2
-      # alloy-linux-amd64.zip, from the release's SHA256SUMS.
-      ALLOY_SHA256: 3694ea4e1044b367e1c21ffe28117f209c5989fa5e604d000321809f871ab701
+      ALLOY_VERSION: ${{ matrix.alloy }}
+      ALLOY_SHA256: ${{ matrix.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -65,6 +76,10 @@ jobs:
             fi
           done
           exit "$status"
+      - name: Module tests
+        # Also after a failure above, so one run reports everything.
+        if: ${{ !cancelled() }}
+        run: alloy/test.sh
 
   yaml:
     name: YAML

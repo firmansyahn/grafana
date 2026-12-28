@@ -32,7 +32,7 @@ host_metrics.unix "node" {
 
 With `revision = "main"`, every change merged to `main` reaches your Alloy on its next pull. To roll changes out on your own schedule, set `revision` to a commit SHA and move it forward when you are ready.
 
-The modules are written for and checked against Alloy v1.19.2.
+The modules are written for Alloy v1.19.2 and later, and checked against v1.19.2 and v1.23.0.
 
 ## Modules
 
@@ -121,7 +121,8 @@ CI ([`.github/workflows/lint.yaml`](.github/workflows/lint.yaml)) runs on every 
 
 | Check | What it runs |
 |---|---|
-| Alloy modules | `alloy fmt` must leave each module unchanged, then `alloy validate` (Alloy v1.19.2) |
+| Alloy modules | `alloy fmt` must leave each module unchanged, then `alloy validate` (Alloy v1.19.2 and v1.23.0) |
+| Module tests | `alloy/test.sh`: runs modules on a real Alloy, against local fakes, and checks what they drop, label and send (both versions; tests in `alloy/tests/`) |
 | YAML | `yamllint --strict .`, configured in `.yamllint.yaml` |
 | Dashboards | `dashboard-linter lint --strict` on each dashboard; `dashboards/.lint` lists the excluded rules and why |
 | Rules | `rules/test.sh`: `promtool check rules` and the unit tests in `rules/tests/` (promtool 3.14, yq 4.53) |
