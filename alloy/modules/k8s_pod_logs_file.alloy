@@ -28,9 +28,11 @@
 //     and any line with /actuator/health.
 //   - Replaces base64 images with [REDUCED_IMAGE]: data: URIs, and image,
 //     avatar, signature and similar JSON fields that hold one.
-//   - Replaces access-token, signature and x-envoy-peer-metadata values with
-//     [REDACTED], and AWS access key IDs and secret keys with
-//     [REDACTED_AWS_KEY_ID] and [REDACTED_AWS_SECRET].
+//   - Replaces x-envoy-peer-metadata values with [REDACTED], and AWS access
+//     key IDs and secret keys with [REDACTED_AWS_KEY_ID] and
+//     [REDACTED_AWS_SECRET].
+// access-token and signature values are NOT redacted, on purpose: some
+// deployments need them visible in their logs. k8s_pod_logs_api redacts them.
 // Site-specific drops and redactions go in your own loki.process: point
 // `forward_to` at it, and have it forward to loki.write.
 //
@@ -402,7 +404,8 @@ declare "kubernetes" {
 			replace    = `"$1":"[REDUCED_IMAGE]"`
 		}
 
-		// Auth material commonly leaked in request/response logs.
+		// Auth material commonly leaked in request/response logs. access-token and
+		// signature are off on purpose: some deployments need them visible.
 		//stage.replace {
 		//	expression = `(?i)\[?"?(?:access-token|signature|x-envoy-peer-metadata)"?\]?\s?:\s?\[?"?\s?([A-Za-z0-9\-._+\/]+={0,2})["']?\]?`
 		//	replace    = "[REDACTED]"
