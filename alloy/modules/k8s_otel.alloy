@@ -12,10 +12,16 @@
 // exporter branch per tenant, keyed on the k8s.namespace.name that
 // k8sattributes stamps here).
 //
-// Because k8sattributes resolves the sending pod by source IP against the API
-// server, the k8s.namespace.name it stamps cannot be spoofed by the client --
-// it is not read from the OTLP payload. All three signals pass through it, so
-// each carries a trustworthy namespace for downstream per-tenant routing.
+// The k8s.namespace.name that decides a record's tenant comes from the API
+// server, never from the sender. The k8s.namespace.*, k8s.pod.*, k8s.node.*
+// and k8s.deployment.* attributes a payload brings along are dropped, and
+// k8sattributes then looks up the pod that owns the connection's source IP and
+// stamps its real ones. All three signals pass through both, so telemetry
+// always belongs to the pod that connects here:
+//   - What an agent or collector relays for other pods counts as its own.
+//     Have those pods send here directly instead.
+//   - A sender whose pod the source IP does not tell -- one with hostNetwork,
+//     or behind SNAT -- gets no namespace, and every tenant_route drops it.
 //
 // A servicegraph connector derives request metrics from spans. It runs inside
 // each tenant_route (not the gateway), fed by that tenant's already-filtered
@@ -23,7 +29,8 @@
 // namespaces. Its edge metrics ship under that tenant's X-Scope-OrgID.
 //
 // Pipeline (gateway):
-//   receiver -> memory_limiter -> k8sattributes -> attributes -> batch -> *_forward_to
+//   receiver -> memory_limiter -> transform (drop claimed identity)
+//     -> k8sattributes -> attributes -> batch -> *_forward_to
 //     logs    -> logs_forward_to
 //     traces  -> traces_forward_to
 //     metrics -> metrics_forward_to
@@ -128,6 +135,40 @@ declare "default" {
 		// deriving edge metrics from that tenant's already-filtered traces, so
 		// service graphs are per-tenant and multi-namespace within a tenant.
 		output {
+			logs    = [otelcol.processor.transform.claimed_identity.input]
+			metrics = [otelcol.processor.transform.claimed_identity.input]
+			traces  = [otelcol.processor.transform.claimed_identity.input]
+		}
+	}
+
+	// Drops what a sender claims about its own identity. k8sattributes never
+	// overwrites a resource attribute that is already set, so a claimed
+	// k8s.namespace.name would win over the real one and file the data under
+	// whichever tenant the sender names. "propagate" rejects the batch should the
+	// statement ever fail, instead of letting the claims through.
+	//
+	// Only claims about which pod this is are dropped. Other k8s.* attributes do
+	// not decide the tenant and are kept: k8s.container.name, for one, is how
+	// k8sattributes tells the containers of a pod apart.
+	otelcol.processor.transform "claimed_identity" {
+		error_mode = "propagate"
+
+		log_statements {
+			context    = "resource"
+			statements = [`delete_matching_keys(resource.attributes, "^k8s[.](namespace|pod|node|deployment)[.]")`]
+		}
+
+		metric_statements {
+			context    = "resource"
+			statements = [`delete_matching_keys(resource.attributes, "^k8s[.](namespace|pod|node|deployment)[.]")`]
+		}
+
+		trace_statements {
+			context    = "resource"
+			statements = [`delete_matching_keys(resource.attributes, "^k8s[.](namespace|pod|node|deployment)[.]")`]
+		}
+
+		output {
 			logs    = [otelcol.processor.k8sattributes.default.input]
 			metrics = [otelcol.processor.k8sattributes.default.input]
 			traces  = [otelcol.processor.k8sattributes.default.input]
@@ -135,6 +176,14 @@ declare "default" {
 	}
 
 	otelcol.processor.k8sattributes "default" {
+		// Tell the sending pod by its connection alone. Without this block the
+		// processor first believes a k8s.pod.ip or ip attribute in the payload.
+		pod_association {
+			source {
+				from = "connection"
+			}
+		}
+
 		// Restrict the pod-metadata cache to a single node when node_name is set.
 		// The default ("") watches all pods, which is REQUIRED for a Deployment
 		// gateway: senders live cluster-wide, so scoping to the gateway's own node
