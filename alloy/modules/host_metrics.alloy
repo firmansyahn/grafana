@@ -20,6 +20,11 @@
 //     or forward_to to send to a remote_write of your own instead.
 //   - Skips Docker, Podman and containerd per-container mounts, so container
 //     churn does not churn node_filesystem_* series.
+//   - Reports the host's network from any network namespace, so a pod needs no
+//     hostNetwork: node_network_*, node_netstat_*, node_sockstat_*,
+//     node_arp_entries and node_udp_queues are read through the host's PID 1.
+//     conntrack and ipvs metrics can't be, and are left out on Kubernetes,
+//     where they would only ever count the pod's own (none).
 //
 // Requirements:
 //   - Host /, /proc and /sys mounted read-only into the collector at
@@ -30,12 +35,11 @@
 //   - Kubernetes: K8S_NODE_NAME exposed to the collector (the Grafana Alloy
 //     Helm chart injects this automatically from spec.nodeName); or pass
 //     node_name.
-//   - Docker/Podman: run with --pid=host and --network=host. /host/proc/net
-//     resolves to the network namespace of the reading process, so without
-//     host networking node_network_* reports the container's own interfaces
-//     rather than the host's. The node name falls back to the container's
-//     hostname, which under --network=host is the host's on both Docker and
-//     Podman (verified); pass node_name if you cannot use host networking.
+//   - Docker/Podman: run with --pid=host and --network=host. The node name
+//     falls back to the container's hostname, which under --network=host is
+//     the host's on both Docker and Podman (verified); pass node_name if you
+//     cannot use host networking. conntrack and ipvs metrics are the host's
+//     only under --network=host.
 //     See the containers declare below for a full run command.
 //
 // Delivery -- every declare in this file supports both, and they are mutually
@@ -165,7 +169,17 @@ declare "unix" {
 		// The xfs collector fails to parse /proc/fs/xfs/stat on some kernels
 		// ("xpc" line is not a uint), erroring on every scrape. It yields no
 		// useful series here, so disable it.
-		disable_collectors = ["infiniband", "tapestats", "xfs"]
+		//
+		// arp to udp_queues run in the network exporter below. conntrack and ipvs
+		// depend on the network namespace as well, but can't join them:
+		// conntrack's counters are sysctls, which only show the reader's own
+		// namespace, and a node whose kube-proxy uses IPVS has a series per
+		// service backend. In a pod both only ever report zeros, so Kubernetes,
+		// which sets KUBERNETES_SERVICE_HOST in every pod, does without.
+		disable_collectors = array.concat(
+			["infiniband", "tapestats", "xfs", "arp", "netdev", "netstat", "sockstat", "udp_queues"],
+			{"true" = ["conntrack", "ipvs"], "false" = []}[string.format("%t", sys.env("KUBERNETES_SERVICE_HOST") != "")],
+		)
 
 		filesystem {
 			// Podman's per-container /dev/shm is a tmpfs, so fs_types_exclude
@@ -197,6 +211,28 @@ declare "unix" {
 
 		netclass {
 			ignored_devices = "^(veth.*|cali.*|[a-f0-9]{15})$"
+		}
+	}
+
+	// /proc/net leads to the network namespace of whoever reads it, so in a pod
+	// these collectors would report the pod's own interface and sockets as the
+	// node's. PID 1 of the host is always in the host's network namespace, and
+	// /host/proc/1/net shows it from anywhere. The filesystem collector reads
+	// PID 1's mounts already, so this takes no further access.
+	prometheus.exporter.unix "network" {
+		rootfs_path    = "/host/root"
+		procfs_path    = "/host/proc/1"
+		sysfs_path     = "/host/sys"
+		set_collectors = ["arp", "netdev", "netstat", "sockstat", "udp_queues"]
+
+		// The host has a device per pod or container, which would add as many
+		// series. The same pattern as for netclass above.
+		arp {
+			device_exclude = "^(veth.*|cali.*|[a-f0-9]{15})$"
+		}
+
+		netdev {
+			device_exclude = "^(veth.*|cali.*|[a-f0-9]{15})$"
 		}
 	}
 
@@ -237,6 +273,51 @@ declare "unix" {
 		// Local exporter only — do not distribute across the cluster.
 		clustering {
 			enabled = false
+		}
+	}
+
+	// The same labels as the node target gets above.
+	discovery.relabel "network" {
+		targets = prometheus.exporter.unix.network.targets
+
+		rule {
+			target_label = "instance"
+			replacement  = coalesce(argument.node_name.value, sys.env("K8S_NODE_NAME"), constants.hostname)
+		}
+
+		rule {
+			target_label = "node"
+			replacement  = coalesce(argument.node_name.value, sys.env("K8S_NODE_NAME"), constants.hostname)
+		}
+
+		rule {
+			target_label = "job"
+			replacement  = coalesce(argument.job_name.value, "integrations/unix")
+		}
+	}
+
+	prometheus.scrape "network" {
+		targets    = discovery.relabel.network.output
+		forward_to = [prometheus.relabel.network.receiver]
+
+		scrape_interval = "30s"
+		scrape_timeout  = "10s"
+
+		// Local exporter only — do not distribute across the cluster.
+		clustering {
+			enabled = false
+		}
+	}
+
+	// With the same labels, both scrapes would write the same up, scrape_* and
+	// node_exporter_build_info series. Those of the node scrape stay.
+	prometheus.relabel "network" {
+		forward_to = [prometheus.relabel.node.receiver]
+
+		rule {
+			source_labels = ["__name__"]
+			regex         = "node_(arp|netstat|network|scrape_collector|sockstat|udp)_.+"
+			action        = "keep"
 		}
 	}
 
