@@ -279,6 +279,9 @@ declare "kubernetes" {
 		}
 
 		// --- Baseline secret redaction -------------------------------------
+		// stage.replace swaps what the capture groups match, not the whole match:
+		// put exactly what has to go in a group, and any other group in (?:...).
+		//
 		// Base64 image payloads (bloat, not secrets).
 		stage.replace {
 			expression = `data:image\/(png|jpe?g|webp);base64,([A-Za-z0-9+\/]+={0,2})`
@@ -298,7 +301,7 @@ declare "kubernetes" {
 
 		// AWS access key IDs and secret access keys.
 		stage.replace {
-			expression = `(A3T[A-Z0-9]|AKIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ASIA)[A-Z0-9]{16}`
+			expression = `((?:A3T[A-Z0-9]|AKIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ASIA)[A-Z0-9]{16})`
 			replace    = "[REDACTED_AWS_KEY_ID]"
 		}
 

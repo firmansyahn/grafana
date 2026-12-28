@@ -391,17 +391,22 @@ declare "kubernetes" {
 		}
 
 		// --- Baseline secret redaction -------------------------------------
+		// stage.replace swaps what the capture groups match, not the whole match:
+		// put exactly what has to go in a group, and any other group in (?:...).
+		//
 		// Base64 image payloads (bloat, not secrets). Cover explicit data URIs
 		// first, then common JSON field names whose values are either data URIs or
-		// raw base64 blobs with recognizable image magic prefixes.
+		// raw base64 blobs with recognizable image magic prefixes. BMP's own magic
+		// is only two characters (Qk), which one in a thousand signatures starts
+		// with too, so it also takes the zeros at a fixed place in its header.
 		stage.replace {
-			expression = `(?i)data:image\/(png|jpe?g|gif|webp|bmp|avif|x-icon|svg\+xml);base64,\s*[A-Za-z0-9+\/_-]+={0,2}`
+			expression = `(?i)(data:image\/(?:png|jpe?g|gif|webp|bmp|avif|x-icon|svg\+xml);base64,\s*[A-Za-z0-9+\/_-]+={0,2})`
 			replace    = "[REDUCED_IMAGE]"
 		}
 
 		stage.replace {
-			expression = `(?i)"(imageBase64|image_base64|base64Image|base64_image|image|thumbnail|avatar|photo|picture|signature)"\s*:\s*"(iVBORw0KGgo|\/9j\/|R0lGOD|UklGR|Qk|AAABAA|PD94bWwg|PHN2Zy)[A-Za-z0-9+\/_-]*={0,2}"`
-			replace    = `"$1":"[REDUCED_IMAGE]"`
+			expression = `(?i)"(?:imageBase64|image_base64|base64Image|base64_image|image|thumbnail|avatar|photo|picture|signature)"\s*:\s*"((?:iVBORw0KGgo|\/9j\/|R0lGOD|UklGR|Qk[A-Za-z0-9+\/]{6}AAAA|AAABAA|PD94bWwg|PHN2Zy)[A-Za-z0-9+\/_-]*={0,2})"`
+			replace    = "[REDUCED_IMAGE]"
 		}
 
 		// Auth material commonly leaked in request/response logs. access-token and
@@ -418,7 +423,7 @@ declare "kubernetes" {
 
 		// AWS access key IDs and secret access keys.
 		stage.replace {
-			expression = `(A3T[A-Z0-9]|AKIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ASIA)[A-Z0-9]{16}`
+			expression = `((?:A3T[A-Z0-9]|AKIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ASIA)[A-Z0-9]{16})`
 			replace    = "[REDACTED_AWS_KEY_ID]"
 		}
 
