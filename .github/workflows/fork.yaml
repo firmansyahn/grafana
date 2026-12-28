@@ -1,0 +1,18 @@
+# Runs the checks on pull requests from forks. A branch of this repository gets
+# them from its push, so its pull requests skip this.
+#
+# main requires "All checks passed", which only the push reports. To merge a
+# fork's pull request, look it over and push its branch to this repository.
+name: Fork
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Fork
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    uses: ./.github/workflows/lint.yaml
