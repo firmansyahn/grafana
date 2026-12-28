@@ -8,9 +8,8 @@ on:
   # Every branch, because a host can import one before it merges.
   push:
     branches: ["**"]
-  # For pull requests from forks. A branch of this repository was already
-  # linted by its push, so the jobs skip those.
-  pull_request:
+  # For fork.yaml.
+  workflow_call:
 
 permissions:
   contents: read
@@ -23,7 +22,6 @@ defaults:
 jobs:
   alloy:
     name: Alloy modules (${{ matrix.alloy }})
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -83,7 +81,6 @@ jobs:
 
   yaml:
     name: YAML
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -97,7 +94,6 @@ jobs:
 
   dashboards:
     name: Grafana dashboards
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -137,7 +133,6 @@ jobs:
 
   rules:
     name: Prometheus rules
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -168,3 +163,22 @@ jobs:
           echo "$PWD/bin" >>"$GITHUB_PATH"
       - name: promtool check and test
         run: rules/test.sh
+
+  # The one check a ruleset requires on main. The other names are no good for
+  # that: they change with the Alloy versions above.
+  passed:
+    name: All checks passed
+    # Also when a job failed or was cancelled. A skipped check counts as passed.
+    if: always()
+    needs: [alloy, yaml, dashboards, rules]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      RESULTS: ${{ join(needs.*.result, ' ') }}
+    steps:
+      - name: Require success from every job
+        run: |
+          echo "$RESULTS"
+          for result in $RESULTS; do
+            [ "$result" = success ] || exit 1
+          done

@@ -127,6 +127,8 @@ CI ([`.github/workflows/lint.yaml`](.github/workflows/lint.yaml)) runs on every 
 | Dashboards | `dashboard-linter lint --strict` on each dashboard; `dashboards/.lint` lists the excluded rules and why |
 | Rules | `rules/test.sh`: `promtool check rules` and the unit tests in `rules/tests/` (promtool 3.14, yq 4.53) |
 
+`main` only takes commits on which all of these passed. Push to a branch, and merge its pull request once its checks are green.
+
 Run `alloy fmt -w <file>` after editing a module. Files are stored with LF line endings (`.gitattributes`).
 
 Anything that imports `main` picks up a merge on its next pull, so keep argument names and label output stable. Mark a breaking change with `!` in the commit title (for example `refactor(k8s)!: ...`) and describe the migration in the pull request.
