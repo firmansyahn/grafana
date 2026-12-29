@@ -91,10 +91,13 @@ The modules are written for Alloy v1.19.2 and later, and checked against v1.19.2
 
 | File | Covers |
 |---|---|
+| [`rules/host-metrics.yaml`](rules/host-metrics.yaml) | Hosts, as `host_metrics.unix` collects them: silent hosts, clock, memory, CPU, disks and network |
+| [`rules/kubernetes.yaml`](rules/kubernetes.yaml) | Kubernetes nodes, pods, workloads, jobs and volumes, and the control plane's certificates and etcd. Built on kube-state-metrics, `host_metrics.kubelet` and `host_metrics.control_plane` |
+| [`rules/self-monitor-alerts.yaml`](rules/self-monitor-alerts.yaml) | Alloy itself, as `self_monitor` collects it: an Alloy that stopped, a config it cannot load, and metrics, logs or OTLP data it loses |
 | [`rules/postgres-metrics.yaml`](rules/postgres-metrics.yaml) | Patroni, etcd, HAProxy, PgBouncer and PostgreSQL, as `postgres_metrics` collects them |
 | [`rules/mongodb-metrics.yaml`](rules/mongodb-metrics.yaml) | MongoDB processes, replica sets and sharding, as `mongodb_metrics` collects them |
 
-Both are Prometheus Operator `PrometheusRule`s. In a namespace that `k8s_alerts.metrics` watches, they are synced into that tenant's Mimir ruler. Without Kubernetes, load the groups with mimirtool:
+All are Prometheus Operator `PrometheusRule`s. In a namespace that `k8s_alerts.metrics` watches, they are synced into that tenant's Mimir ruler. Without Kubernetes, load the groups with mimirtool:
 
 ```sh
 yq '{"namespace": .metadata.name, "groups": .spec.groups}' \
@@ -103,6 +106,8 @@ mimirtool rules load postgres-metrics.rules.yaml --address=<mimir> --id=<tenant>
 ```
 
 Add `--user` and `--key` when Mimir sits behind basic auth. The rules have to land in the tenant the metrics are written to, and the tenant's Alertmanager needs a route that delivers them. The rules select by metric name, not by job, so they also cover the same software scraped some other way. The header of each file explains its labels and thresholds.
+
+`host-metrics`, `kubernetes` and `self-monitor-alerts` cover every cluster and host that writes to the tenant, so load them once per tenant, or in each cluster with `k8s_alerts.metrics_scoped`. Their alerts carry a `component` label (`host`, `kubernetes` or `alloy`) to route on. `self-monitor-alerts`, and the certificate and etcd rules in `kubernetes`, do select by job: the one the module sets.
 
 ## Dashboards
 

@@ -1,0 +1,536 @@
+# Unit tests for self-monitor-alerts.yaml. Run them with rules/test.sh: promtool
+# reads plain rule files, not PrometheusRules, so the script writes the groups
+# out as self-monitor-alerts.rules.yaml beside a copy of this file.
+#
+# Every rule has a firing case. The cases a rule must NOT fire on are commented
+# where they appear.
+rule_files:
+  - self-monitor-alerts.rules.yaml
+evaluation_interval: 1m
+tests:
+  - name: an Alloy that went silent, and one that never reported
+    interval: 1m
+    input_series:
+      - series: alloy_build_info{cluster_name="c1", instance="n1", job="integrations/self", version="v1.23.0"}
+        values: 1x120
+      # Upgraded at 60m: another version, the same Alloy.
+      - series: alloy_build_info{cluster_name="c1", instance="n2", job="integrations/self", version="v1.22.0"}
+        values: 1x60
+      - series: alloy_build_info{cluster_name="c1", instance="n2", job="integrations/self", version="v1.23.0"}
+        values: _x61 1x60
+      - series: alloy_build_info{instance="vm1", job="integrations/self", version="v1.23.0"}
+        values: 1x70
+      - series: kube_node_info{cluster_name="c1", node="n1", instance="ksm:8080"}
+        values: 1x120
+      - series: kube_node_info{cluster_name="c1", node="n2", instance="ksm:8080"}
+        values: 1x120
+      - series: kube_node_info{cluster_name="c1", node="n3", instance="ksm:8080"}
+        values: 1x120
+      # c2 does not run Alloy on its nodes.
+      - series: alloy_build_info{cluster_name="c2", instance="alloy-0", job="integrations/self", version="v1.23.0"}
+        values: 1x120
+      - series: kube_node_info{cluster_name="c2", node="m1", instance="ksm:8080"}
+        values: 1x120
+    alert_rule_test:
+      # vm1 stopped only 12 minutes ago.
+      - eval_time: 82m
+        alertname: AlloyInstanceDown
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: alloy
+              cluster_name: c1
+              instance: n3
+            exp_annotations:
+              description: 'It has not reported for 15 minutes, although it did within the last 7 days or belongs on this node. Everything it collects is missing too, and so are the alerts on that. The host is down, the Alloy is not running, or all its writes are refused: its log says so. An Alloy removed on purpose keeps this firing for up to 7 days; silence it.'
+              summary: Nothing from the Alloy on n3
+      - eval_time: 90m
+        alertname: AlloyInstanceDown
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: alloy
+              cluster_name: c1
+              instance: n3
+            exp_annotations:
+              description: 'It has not reported for 15 minutes, although it did within the last 7 days or belongs on this node. Everything it collects is missing too, and so are the alerts on that. The host is down, the Alloy is not running, or all its writes are refused: its log says so. An Alloy removed on purpose keeps this firing for up to 7 days; silence it.'
+              summary: Nothing from the Alloy on n3
+          - exp_labels:
+              severity: warning
+              component: alloy
+              instance: vm1
+            exp_annotations:
+              description: 'It has not reported for 15 minutes, although it did within the last 7 days or belongs on this node. Everything it collects is missing too, and so are the alerts on that. The host is down, the Alloy is not running, or all its writes are refused: its log says so. An Alloy removed on purpose keeps this firing for up to 7 days; silence it.'
+              summary: Nothing from the Alloy on vm1
+  - name: config and components
+    interval: 1m
+    input_series:
+      - series: alloy_config_last_load_successful{cluster_name="c1", instance="n1", job="integrations/self"}
+        values: 1x5 0x35
+      - series: alloy_config_last_load_successful{cluster_name="c1", instance="n2", job="integrations/self"}
+        values: 1x40
+      - series: alloy_component_controller_running_components{cluster_name="c1", instance="n1", job="integrations/self", health_type="healthy"}
+        values: 40x40
+      - series: alloy_component_controller_running_components{cluster_name="c1", instance="n1", job="integrations/self", health_type="unhealthy"}
+        values: 6x40
+      - series: alloy_component_controller_running_components{cluster_name="c1", instance="n1", job="integrations/self", controller_id="self_monitor.default.alloy", health_type="exited"}
+        values: 1x40
+      # Its flag stays after another node took over the sync.
+      - series: alloy_component_controller_running_components{cluster_name="c1", instance="n1", job="integrations/self", controller_id="k8s_alert.metrics.acme", health_type="unhealthy"}
+        values: 1x40
+      - series: alloy_component_controller_running_components{cluster_name="c1", instance="n2", job="integrations/self", controller_id="k8s_alerts.metrics.acme", health_type="unhealthy"}
+        values: 1x40
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: AlloyConfigReloadFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: alloy
+              cluster_name: c1
+              instance: n1
+              job: integrations/self
+            exp_annotations:
+              description: It still runs the last config that worked, so data keeps arriving, but no change since then has taken effect, and it will not start again with this one. Usually a config that uses a module argument the imported module does not have yet. The Alloy log has the error.
+              summary: Alloy on n1 cannot load its config
+      - eval_time: 20m
+        alertname: AlloyComponentsUnhealthy
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: alloy
+              cluster_name: c1
+              instance: n1
+            exp_annotations:
+              description: 'A component fails while the rest keeps running, so what is missing is one signal, not all of them. In the root config it is most often the import.git blocks: one failed pull marks every import unhealthy until the next one, while the modules already loaded keep running. The Alloy log names the component and has the error.'
+              summary: Alloy on n1 has 7 unhealthy component(s)
+              unhealthy_components: "root config: 6 unhealthy\nmodule self_monitor.default.alloy: 1 exited"
+  - name: clustering
+    interval: 1m
+    input_series:
+      # c1 split in two halves that see two peers each.
+      - series: cluster_node_peers{cluster_name="c1", instance="n1", job="integrations/self", state="participant"}
+        values: 2x40
+      - series: cluster_node_peers{cluster_name="c1", instance="n2", job="integrations/self", state="participant"}
+        values: 2x40
+      - series: cluster_node_peers{cluster_name="c1", instance="n3", job="integrations/self", state="participant"}
+        values: 2x40
+      - series: cluster_node_peers{cluster_name="c1", instance="n4", job="integrations/self", state="participant"}
+        values: 2x40
+      # c2 has one node that is starting. It counts as a peer.
+      - series: cluster_node_peers{cluster_name="c2", instance="n1", job="integrations/self", state="participant"}
+        values: 1x40
+      - series: cluster_node_peers{cluster_name="c2", instance="n1", job="integrations/self", state="viewer"}
+        values: 1x40
+      - series: cluster_node_peers{cluster_name="c2", instance="n2", job="integrations/self", state="participant"}
+        values: 1x40
+      - series: cluster_node_peers{cluster_name="c2", instance="n2", job="integrations/self", state="viewer"}
+        values: 1x40
+      # c3 sees a third peer that does not report: AlloyInstanceDown's.
+      - series: cluster_node_peers{cluster_name="c3", instance="n1", job="integrations/self", state="participant"}
+        values: 3x40
+      - series: cluster_node_peers{cluster_name="c3", instance="n2", job="integrations/self", state="participant"}
+        values: 3x40
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: AlloyClusterRingSplit
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: alloy
+              cluster_name: c1
+            exp_annotations:
+              description: Clustered Alloys divide their targets among the peers they see. When they disagree on who is there, some targets are scraped twice and others not at all. Usually the nodes cannot reach each other on Alloy's HTTP port; their logs name the peers they fail to join.
+              summary: 4 Alloy nodes of cluster c1 do not see all the others
+  - name: rule sync
+    interval: 1m
+    input_series:
+      # The ruler answers, and refuses a rule at every sync.
+      - series: mimir_rules_config_updates_total{cluster_name="c1", instance="n1", job="integrations/self", component_path="/k8s_alert.metrics.refused"}
+        values: 1x90
+      - series: mimir_rules_mimir_client_request_duration_seconds_count{cluster_name="c1", instance="n1", job="integrations/self", component_path="/k8s_alert.metrics.refused", status_code="200"}
+        values: 0+1x90
+      - series: mimir_rules_events_failed_total{cluster_name="c1", instance="n1", job="integrations/self", component_path="/k8s_alert.metrics.refused", type="sync-mimir"}
+        values: 0+1x90
+      # The ruler does not answer.
+      - series: loki_rules_config_updates_total{cluster_name="c1", instance="n1", job="integrations/self", component_path="/k8s_alert.logs.silent"}
+        values: 1x90
+      - series: loki_rules_loki_client_request_duration_seconds_count{cluster_name="c1", instance="n1", job="integrations/self", component_path="/k8s_alert.logs.silent", status_code="503"}
+        values: 0+1x90
+      # Never got as far as asking.
+      - series: mimir_rules_config_updates_total{cluster_name="c1", instance="n1", job="integrations/self", component_path="/k8s_alert.metrics.stuck"}
+        values: 1x90
+      # n1 failed once, long ago, and n2 does the work. No rules yet: 404.
+      - series: loki_rules_config_updates_total{cluster_name="c1", instance="n1", job="integrations/self", component_path="/k8s_alert.logs.moved"}
+        values: 1x90
+      - series: loki_rules_config_updates_total{cluster_name="c1", instance="n2", job="integrations/self", component_path="/k8s_alert.logs.moved"}
+        values: 1x90
+      - series: loki_rules_events_failed_total{cluster_name="c1", instance="n1", job="integrations/self", component_path="/k8s_alert.logs.moved", type="sync-loki"}
+        values: 3x90
+      - series: loki_rules_loki_client_request_duration_seconds_count{cluster_name="c1", instance="n2", job="integrations/self", component_path="/k8s_alert.logs.moved", status_code="404"}
+        values: 0+1x90
+      # One failed sync at 40m.
+      - series: mimir_rules_config_updates_total{cluster_name="c1", instance="n1", job="integrations/self", component_path="/k8s_alert.metrics.once"}
+        values: 1x90
+      - series: mimir_rules_mimir_client_request_duration_seconds_count{cluster_name="c1", instance="n1", job="integrations/self", component_path="/k8s_alert.metrics.once", status_code="200"}
+        values: 0+1x90
+      - series: mimir_rules_events_failed_total{cluster_name="c1", instance="n1", job="integrations/self", component_path="/k8s_alert.metrics.once", type="sync-mimir"}
+        values: 0x39 1x50
+    alert_rule_test:
+      - eval_time: 75m
+        alertname: AlloyRuleSyncFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: alloy
+              cluster_name: c1
+              component_path: /k8s_alert.metrics.refused
+            exp_annotations:
+              description: For 30 minutes, changes to the PrometheusRules it watches have not reached the ruler, or not all of them. The rules already there keep running. Either the ruler does not answer, or it refuses a rule; one that does not parse holds back the others beside it. The Alloy log has the ruler's reply.
+              summary: /k8s_alert.metrics.refused in cluster c1 does not sync its alert rules
+          - exp_labels:
+              severity: warning
+              component: alloy
+              cluster_name: c1
+              component_path: /k8s_alert.logs.silent
+            exp_annotations:
+              description: For 30 minutes, changes to the PrometheusRules it watches have not reached the ruler, or not all of them. The rules already there keep running. Either the ruler does not answer, or it refuses a rule; one that does not parse holds back the others beside it. The Alloy log has the ruler's reply.
+              summary: /k8s_alert.logs.silent in cluster c1 does not sync its alert rules
+          - exp_labels:
+              severity: warning
+              component: alloy
+              cluster_name: c1
+              component_path: /k8s_alert.metrics.stuck
+            exp_annotations:
+              description: For 30 minutes, changes to the PrometheusRules it watches have not reached the ruler, or not all of them. The rules already there keep running. Either the ruler does not answer, or it refuses a rule; one that does not parse holds back the others beside it. The Alloy log has the ruler's reply.
+              summary: /k8s_alert.metrics.stuck in cluster c1 does not sync its alert rules
+  # Times are seconds since 1970, and the tests start at 0.
+  - name: metrics on their way out
+    interval: 1m
+    input_series:
+      # Falls behind by half a minute every minute, from 1000 seconds on.
+      - series: prometheus_remote_storage_queue_highest_timestamp_seconds{cluster_name="c1", instance="n1", job="integrations/self", component_path="/k8s_metrics.kubernetes.acme", component_id="prometheus.remote_write.default", url="u"}
+        values: 1000+60x40
+      - series: prometheus_remote_storage_queue_highest_sent_timestamp_seconds{cluster_name="c1", instance="n1", job="integrations/self", component_path="/k8s_metrics.kubernetes.acme", component_id="prometheus.remote_write.default", url="u"}
+        values: 1000+30x40
+      # Another queue of the same Alloy keeps up.
+      - series: prometheus_remote_storage_queue_highest_timestamp_seconds{cluster_name="c1", instance="n1", job="integrations/self", component_path="/", component_id="prometheus.remote_write.main", url="u"}
+        values: 1000+60x40
+      - series: prometheus_remote_storage_queue_highest_sent_timestamp_seconds{cluster_name="c1", instance="n1", job="integrations/self", component_path="/", component_id="prometheus.remote_write.main", url="u"}
+        values: 985+60x40
+      # Has never sent anything.
+      - series: prometheus_remote_storage_queue_highest_timestamp_seconds{instance="vm1", job="integrations/self", component_path="/", component_id="prometheus.remote_write.main", url="u"}
+        values: 1700000000+60x40
+      - series: prometheus_remote_storage_queue_highest_sent_timestamp_seconds{instance="vm1", job="integrations/self", component_path="/", component_id="prometheus.remote_write.main", url="u"}
+        values: '0x40'
+      # Has had nothing to send.
+      - series: prometheus_remote_storage_queue_highest_timestamp_seconds{instance="vm2", job="integrations/self", component_path="/", component_id="prometheus.remote_write.main", url="u"}
+        values: '0x40'
+      - series: prometheus_remote_storage_queue_highest_sent_timestamp_seconds{instance="vm2", job="integrations/self", component_path="/", component_id="prometheus.remote_write.main", url="u"}
+        values: '0x40'
+      - series: prometheus_remote_storage_samples_failed_total{cluster_name="c1", instance="n1", job="integrations/self", component_path="/k8s_metrics.kubernetes.acme", component_id="prometheus.remote_write.default", url="u"}
+        values: 0+5x40
+      # Lost some once, at 10m.
+      - series: prometheus_remote_storage_samples_failed_total{cluster_name="c1", instance="n2", job="integrations/self", component_path="/", component_id="prometheus.remote_write.main", url="u"}
+        values: 0x9 500x31
+      # Every batch takes between 2.5 and 5 seconds on n1, and up to 1 on n2.
+      - series: prometheus_remote_storage_sent_batch_duration_seconds_bucket{cluster_name="c1", instance="n1", job="integrations/self", component_path="/", le="2.5"}
+        values: '0x40'
+      - series: prometheus_remote_storage_sent_batch_duration_seconds_bucket{cluster_name="c1", instance="n1", job="integrations/self", component_path="/", le="5"}
+        values: 0+100x40
+      - series: prometheus_remote_storage_sent_batch_duration_seconds_bucket{cluster_name="c1", instance="n1", job="integrations/self", component_path="/", le="+Inf"}
+        values: 0+100x40
+      - series: prometheus_remote_storage_sent_batch_duration_seconds_bucket{cluster_name="c1", instance="n2", job="integrations/self", component_path="/", le="1"}
+        values: 0+100x40
+      - series: prometheus_remote_storage_sent_batch_duration_seconds_bucket{cluster_name="c1", instance="n2", job="integrations/self", component_path="/", le="+Inf"}
+        values: 0+100x40
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: AlloyRemoteWriteLagHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: alloy
+              cluster_name: c1
+              instance: n1
+              component_path: /k8s_metrics.kubernetes.acme
+              component_id: prometheus.remote_write.default
+            exp_annotations:
+              description: The metrics of this remote_write arrive late, so dashboards show gaps and alerts on them fire late or not at all. Mimir is slow or does not answer, or the queue is too small for what it has to send. What is still waiting when it leaves the WAL is lost.
+              summary: prometheus.remote_write.default (/k8s_metrics.kubernetes.acme) on n1 is 15m 0s behind
+          - exp_labels:
+              severity: warning
+              component: alloy
+              instance: vm1
+              component_path: /
+              component_id: prometheus.remote_write.main
+            exp_annotations:
+              description: The metrics of this remote_write arrive late, so dashboards show gaps and alerts on them fire late or not at all. Mimir is slow or does not answer, or the queue is too small for what it has to send. What is still waiting when it leaves the WAL is lost.
+              summary: prometheus.remote_write.main (/) on vm1 has never sent anything
+      - eval_time: 25m
+        alertname: AlloyRemoteWriteSamplesFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: alloy
+              cluster_name: c1
+              instance: n1
+              component_path: /k8s_metrics.kubernetes.acme
+              component_id: prometheus.remote_write.default
+            exp_annotations:
+              description: 'Mimir refuses them, so they are lost. The Alloy log has its reason: the tenant is at its series limit, samples are too old or out of order, or a request is too large.'
+              summary: prometheus.remote_write.default (/k8s_metrics.kubernetes.acme) on n1 loses samples
+      - eval_time: 25m
+        alertname: AlloyRemoteWriteEgressLatencyHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: alloy
+              cluster_name: c1
+              instance: n1
+            exp_annotations:
+              description: That is the 99th percentile, for 15 minutes. Mimir or the network to it is slow. If it goes on, the queues fall behind and AlloyRemoteWriteLagHigh follows.
+              summary: Alloy on n1 needs 4.975s to send a batch of metrics
+  - name: logs on their way out
+    interval: 1m
+    input_series:
+      - series: loki_write_dropped_entries_total{cluster_name="c1", instance="n1", job="integrations/self", component_path="/", host="loki", tenant="acme", reason="ingester_error"}
+        values: 0+3x40
+      - series: loki_write_dropped_entries_total{cluster_name="c1", instance="n1", job="integrations/self", component_path="/", host="loki", tenant="acme", reason="rate_limited"}
+        values: '0x40'
+      # No tenant: a Loki without multi-tenancy.
+      - series: loki_write_dropped_entries_total{instance="vm1", job="integrations/self", component_path="/", host="loki", reason="rate_limited"}
+        values: 0+3x40
+      - series: loki_write_request_duration_seconds_bucket{cluster_name="c1", instance="n1", job="integrations/self", component_path="/", le="2.5"}
+        values: '0x40'
+      - series: loki_write_request_duration_seconds_bucket{cluster_name="c1", instance="n1", job="integrations/self", component_path="/", le="5"}
+        values: 0+100x40
+      - series: loki_write_request_duration_seconds_bucket{cluster_name="c1", instance="n1", job="integrations/self", component_path="/", le="+Inf"}
+        values: 0+100x40
+      - series: loki_write_request_duration_seconds_bucket{cluster_name="c1", instance="n2", job="integrations/self", component_path="/", le="1"}
+        values: 0+100x40
+      - series: loki_write_request_duration_seconds_bucket{cluster_name="c1", instance="n2", job="integrations/self", component_path="/", le="+Inf"}
+        values: 0+100x40
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: AlloyLokiEntriesDropped
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: alloy
+              cluster_name: c1
+              instance: n1
+              tenant: acme
+              reason: ingester_error
+            exp_annotations:
+              description: They never reach Loki. ingester_error means that Loki refused them, often for a line longer than its limit, or did not answer until the retries ran out; rate_limited and stream_limited are limits of the tenant. The Alloy log has Loki's reply.
+              summary: Alloy on n1 loses log entries of tenant acme (ingester_error)
+          - exp_labels:
+              severity: warning
+              component: alloy
+              instance: vm1
+              reason: rate_limited
+            exp_annotations:
+              description: They never reach Loki. ingester_error means that Loki refused them, often for a line longer than its limit, or did not answer until the retries ran out; rate_limited and stream_limited are limits of the tenant. The Alloy log has Loki's reply.
+              summary: Alloy on vm1 loses log entries (rate_limited)
+      - eval_time: 25m
+        alertname: AlloyLokiWriteLatencyHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: alloy
+              cluster_name: c1
+              instance: n1
+            exp_annotations:
+              description: That is the 99th percentile, for 15 minutes. Loki or the network to it is slow. If it goes on, batches run out of retries and AlloyLokiEntriesDropped follows.
+              summary: Alloy on n1 needs 4.975s to send a batch of logs
+  - name: OTLP
+    interval: 1m
+    input_series:
+      # 7 of 8 spans on c1 come from a pod of another node.
+      - series: otelcol_k8s_pod_association_total{cluster_name="c1", instance="n1", job="integrations/self", otelcol_signal="traces", status="error"}
+        values: 0+70x60
+      - series: otelcol_k8s_pod_association_total{cluster_name="c1", instance="n1", job="integrations/self", otelcol_signal="traces", status="success"}
+        values: 0+10x60
+      # 2% of the metrics: a sender on the host network, say.
+      - series: otelcol_k8s_pod_association_total{cluster_name="c1", instance="n1", job="integrations/self", otelcol_signal="metrics", status="error"}
+        values: 0+2x60
+      - series: otelcol_k8s_pod_association_total{cluster_name="c1", instance="n1", job="integrations/self", otelcol_signal="metrics", status="success"}
+        values: 0+98x60
+      # Nobody sends anything.
+      - series: otelcol_k8s_pod_association_total{cluster_name="c2", instance="n1", job="integrations/self", otelcol_signal="logs", status="error"}
+        values: 50x60
+      - series: otelcol_k8s_pod_association_total{cluster_name="c2", instance="n1", job="integrations/self", otelcol_signal="logs", status="success"}
+        values: 1x60
+      # Refused by the backend.
+      - series: otelcol_exporter_send_failed_spans_total{cluster_name="c1", instance="n1", job="integrations/self", exporter="otlphttp/a"}
+        values: 0+5x60
+      # The queue is full, and what is sent arrives.
+      - series: otelcol_exporter_send_failed_metric_points_total{cluster_name="c1", instance="n1", job="integrations/self", exporter="otlphttp/a"}
+        values: '0x60'
+      - series: otelcol_exporter_enqueue_failed_metric_points_total{cluster_name="c1", instance="n1", job="integrations/self", exporter="otlphttp/a"}
+        values: 0+5x60
+      - series: otelcol_exporter_send_failed_log_records_total{cluster_name="c1", instance="n2", job="integrations/self", exporter="otlphttp/a"}
+        values: 0+5x60
+      # Refused a few once, at 5m.
+      - series: otelcol_receiver_refused_spans_total{cluster_name="c1", instance="n1", job="integrations/self", receiver="otlp"}
+        values: 0x4 5x55
+      - series: otelcol_receiver_refused_metric_points_total{cluster_name="c1", instance="n1", job="integrations/self", receiver="otlp"}
+        values: 0+5x60
+      - series: otelcol_receiver_refused_log_records_total{cluster_name="c1", instance="n2", job="integrations/self", receiver="otlp"}
+        values: 0+5x60
+      - series: otelcol_receiver_refused_spans_total{cluster_name="c1", instance="n2", job="integrations/self", receiver="otlp"}
+        values: 0+5x60
+    alert_rule_test:
+      - eval_time: 35m
+        alertname: AlloyOTLPSendersUnknown
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: alloy
+              cluster_name: c1
+              otelcol_signal: traces
+            exp_annotations:
+              description: 'It looks for the sender''s pod to learn its namespace, and with that its tenant. Without one, k8s_otel has nowhere to send the data and drops it. When Alloy runs on every node, each knows only its own node''s pods, so the Service in front of it needs internalTrafficPolicy: Local. Senders outside the cluster or on the host network have no pod to find.'
+              summary: Alloy cannot tell who sends 87.5% of the OTLP traces in cluster c1
+      - eval_time: 25m
+        alertname: AlloyOTLPExportFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: alloy
+              cluster_name: c1
+              instance: n1
+              signal: traces
+            exp_annotations:
+              description: The backend refuses them, has not answered until the retries ran out, or is so slow that the exporter's queue is full. Either way they are lost. The Alloy log has the exporter and the backend's reply.
+              summary: Alloy on n1 loses OTLP traces on the way out
+          - exp_labels:
+              severity: warning
+              component: alloy
+              cluster_name: c1
+              instance: n1
+              signal: metrics
+            exp_annotations:
+              description: The backend refuses them, has not answered until the retries ran out, or is so slow that the exporter's queue is full. Either way they are lost. The Alloy log has the exporter and the backend's reply.
+              summary: Alloy on n1 loses OTLP metrics on the way out
+          - exp_labels:
+              severity: warning
+              component: alloy
+              cluster_name: c1
+              instance: n2
+              signal: logs
+            exp_annotations:
+              description: The backend refuses them, has not answered until the retries ran out, or is so slow that the exporter's queue is full. Either way they are lost. The Alloy log has the exporter and the backend's reply.
+              summary: Alloy on n2 loses OTLP logs on the way out
+      - eval_time: 25m
+        alertname: AlloyOTLPDataRefused
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: alloy
+              cluster_name: c1
+              instance: n1
+              signal: metrics
+            exp_annotations:
+              description: It cannot take in what applications send, nearly always because its memory limiter is at its limit. Applications retry for a while, then drop the data.
+              summary: Alloy on n1 refuses OTLP metrics
+          - exp_labels:
+              severity: warning
+              component: alloy
+              cluster_name: c1
+              instance: n2
+              signal: logs
+            exp_annotations:
+              description: It cannot take in what applications send, nearly always because its memory limiter is at its limit. Applications retry for a while, then drop the data.
+              summary: Alloy on n2 refuses OTLP logs
+          - exp_labels:
+              severity: warning
+              component: alloy
+              cluster_name: c1
+              instance: n2
+              signal: traces
+            exp_annotations:
+              description: It cannot take in what applications send, nearly always because its memory limiter is at its limit. Applications retry for a while, then drop the data.
+              summary: Alloy on n2 refuses OTLP traces
+  - name: Alloy's own resources
+    interval: 1m
+    input_series:
+      # An evaluation takes between 5 and 10 seconds on n1, and up to 1 on n2.
+      - series: alloy_component_evaluation_seconds_bucket{cluster_name="c1", instance="n1", job="integrations/self", component_path="/", le="5"}
+        values: '0x40'
+      - series: alloy_component_evaluation_seconds_bucket{cluster_name="c1", instance="n1", job="integrations/self", component_path="/", le="10"}
+        values: 0+100x40
+      - series: alloy_component_evaluation_seconds_bucket{cluster_name="c1", instance="n1", job="integrations/self", component_path="/", le="+Inf"}
+        values: 0+100x40
+      - series: alloy_component_evaluation_seconds_bucket{cluster_name="c1", instance="n2", job="integrations/self", component_path="/", le="1"}
+        values: 0+100x40
+      - series: alloy_component_evaluation_seconds_bucket{cluster_name="c1", instance="n2", job="integrations/self", component_path="/", le="+Inf"}
+        values: 0+100x40
+      - series: go_memstats_sys_bytes{cluster_name="c1", instance="n1", job="integrations/self"}
+        values: 110x40
+      - series: go_memstats_heap_released_bytes{cluster_name="c1", instance="n1", job="integrations/self"}
+        values: 12x40
+      - series: go_gc_gomemlimit_bytes{cluster_name="c1", instance="n1", job="integrations/self"}
+        values: 100x40
+      # Resident memory over the limit, but the Go runtime holds half of it.
+      - series: alloy_resources_process_resident_memory_bytes{cluster_name="c1", instance="n2", job="integrations/self"}
+        values: 105x40
+      - series: go_memstats_sys_bytes{cluster_name="c1", instance="n2", job="integrations/self"}
+        values: 60x40
+      - series: go_memstats_heap_released_bytes{cluster_name="c1", instance="n2", job="integrations/self"}
+        values: 10x40
+      - series: go_gc_gomemlimit_bytes{cluster_name="c1", instance="n2", job="integrations/self"}
+        values: 100x40
+      # No limit.
+      - series: go_memstats_sys_bytes{instance="vm1", job="integrations/self"}
+        values: 9000000000x40
+      - series: go_memstats_heap_released_bytes{instance="vm1", job="integrations/self"}
+        values: '0x40'
+      - series: go_gc_gomemlimit_bytes{instance="vm1", job="integrations/self"}
+        values: 9223372036854775807x40
+      - series: process_open_fds{cluster_name="c1", instance="n1", job="integrations/self"}
+        values: 950x40
+      - series: process_max_fds{cluster_name="c1", instance="n1", job="integrations/self"}
+        values: 1000x40
+      # Not an Alloy.
+      - series: process_open_fds{instance="n9", job="integrations/other"}
+        values: 990x40
+      - series: process_max_fds{instance="n9", job="integrations/other"}
+        values: 1000x40
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: AlloyComponentEvaluationSlow
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: alloy
+              cluster_name: c1
+              instance: n1
+            exp_annotations:
+              description: That is the 99th percentile, for 15 minutes. New targets and changed settings reach the components late, so scrapes go to pods that are gone and miss new ones. Usually a host that is short of CPU.
+              summary: Alloy on n1 needs 9.95s to evaluate a component
+      - eval_time: 20m
+        alertname: AlloyMemoryHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: alloy
+              cluster_name: c1
+              instance: n1
+              job: integrations/self
+            exp_annotations:
+              description: 'That is GOMEMLIMIT, which Alloy sets to 90% of its container''s limit. This close to it, Alloy spends more and more CPU on freeing memory, and past it the kernel kills it. Raise the container''s limit, or collect less: fewer targets, fewer series, fewer tenants per node.'
+              summary: Alloy on n1 is at 98% of its memory limit
+      - eval_time: 20m
+        alertname: AlloyFileDescriptorsHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: alloy
+              cluster_name: c1
+              instance: n1
+              job: integrations/self
+            exp_annotations:
+              description: At the limit it can open no more log files or connections, which looks like targets that are down and logs that stop. Raise the limit (LimitNOFILE, or the container runtime's), or tail fewer files.
+              summary: Alloy on n1 uses 95% of its file descriptors
