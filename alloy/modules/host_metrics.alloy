@@ -320,6 +320,20 @@ declare "unix" {
 // existing dashboards and alerts keep working: job="kubelet" on all four
 // endpoints, distinguished by an explicit metrics_path label.
 //
+// What is left out:
+//   A kubelet exposes far more than dashboards and alerts read, most of it once
+//   per container. Unless drop_unused is false, this declare drops
+//     - what kube-prometheus-stack drops from its own kubelet scrape, such as
+//       cgroups that belong to no pod and the CNI's interfaces. Two of its
+//       choices are kept, because dashboards and Mimir's own alerts read them:
+//       container_cpu_cfs_throttled_seconds_total and
+//       container_spec_memory_limit_bytes.
+//     - the container metrics that /metrics/resource repeats from
+//       /metrics/cadvisor. With both, a sum over
+//       container_memory_working_set_bytes counts every container twice.
+//     - kubernetes_feature_enabled, and the buckets of histograms about the
+//       kubelet's own internals. Their _sum and _count stay.
+//
 // Requirements:
 //   - RBAC: get/list/watch on nodes and nodes/metrics. The Alloy Helm chart
 //     grants both by default via rbac.clusterRules.
@@ -383,6 +397,12 @@ declare "kubelet" {
 	// an explicit false and always skip verification.
 	argument "insecure_skip_verify" {
 		comment  = "Skip verification of the kubelet serving certificate (default: true). The kubelet self-signs unless the cluster runs with serverTLSBootstrap, so the service account CA does not validate it — this is why kube-prometheus-stack also defaults to true. Set false only where kubelet certs are signed by the cluster CA."
+		optional = true
+		default  = true
+	}
+
+	argument "drop_unused" {
+		comment  = "Drop the series under \"What is left out\" in the header (default: true). Set false to ship everything the kubelet exposes."
 		optional = true
 		default  = true
 	}
@@ -473,7 +493,10 @@ declare "kubelet" {
 
 	prometheus.scrape "kubelet" {
 		targets    = discovery.relabel.kubelet.output
-		forward_to = coalesce(argument.forward_to.value, [prometheus.remote_write.default.receiver])
+		forward_to = {
+			"true"  = [prometheus.relabel.unused.receiver],
+			"false" = coalesce(argument.forward_to.value, [prometheus.remote_write.default.receiver]),
+		}[string.format("%t", argument.drop_unused.value)]
 
 		job_name     = "kubelet"
 		metrics_path = "/metrics"
@@ -501,7 +524,10 @@ declare "kubelet" {
 
 	prometheus.scrape "cadvisor" {
 		targets    = discovery.relabel.cadvisor.output
-		forward_to = coalesce(argument.forward_to.value, [prometheus.remote_write.default.receiver])
+		forward_to = {
+			"true"  = [prometheus.relabel.unused.receiver],
+			"false" = coalesce(argument.forward_to.value, [prometheus.remote_write.default.receiver]),
+		}[string.format("%t", argument.drop_unused.value)]
 
 		job_name     = "kubelet"
 		metrics_path = "/metrics/cadvisor"
@@ -525,7 +551,10 @@ declare "kubelet" {
 
 	prometheus.scrape "probes" {
 		targets    = discovery.relabel.probes.output
-		forward_to = coalesce(argument.forward_to.value, [prometheus.remote_write.default.receiver])
+		forward_to = {
+			"true"  = [prometheus.relabel.unused.receiver],
+			"false" = coalesce(argument.forward_to.value, [prometheus.remote_write.default.receiver]),
+		}[string.format("%t", argument.drop_unused.value)]
 
 		job_name     = "kubelet"
 		metrics_path = "/metrics/probes"
@@ -549,7 +578,10 @@ declare "kubelet" {
 
 	prometheus.scrape "resource" {
 		targets    = discovery.relabel.resource.output
-		forward_to = coalesce(argument.forward_to.value, [prometheus.remote_write.default.receiver])
+		forward_to = {
+			"true"  = [prometheus.relabel.unused.receiver],
+			"false" = coalesce(argument.forward_to.value, [prometheus.remote_write.default.receiver]),
+		}[string.format("%t", argument.drop_unused.value)]
 
 		job_name     = "kubelet"
 		metrics_path = "/metrics/resource"
@@ -568,6 +600,59 @@ declare "kubelet" {
 
 		clustering {
 			enabled = false
+		}
+	}
+
+	// See "What is left out" in the header.
+	prometheus.relabel "unused" {
+		forward_to = coalesce(argument.forward_to.value, [prometheus.remote_write.default.receiver])
+
+		// Cgroups that belong to no pod: slices, system services, the root.
+		rule {
+			source_labels = ["metrics_path", "id", "pod"]
+			regex         = "/metrics/cadvisor;.+;"
+			action        = "drop"
+		}
+
+		rule {
+			source_labels = ["__name__"]
+			regex         = "container_(blkio_device_usage_total|cpu_(load_average_10s|load_d_average_10s|system_seconds_total|user_seconds_total)|file_descriptors|fs_(io_current|io_time_seconds_total|io_time_weighted_seconds_total|reads_merged_total|sector_reads_total|sector_writes_total|writes_merged_total)|memory_mapped_file|spec_(cpu_.+|memory_(reservation|swap)_limit_bytes)|tasks_state|threads_max|ulimits_soft)"
+			action        = "drop"
+		}
+
+		// scope="container" has the container's own.
+		rule {
+			source_labels = ["__name__", "scope"]
+			regex         = "container_memory_failures_total;hierarchy"
+			action        = "drop"
+		}
+
+		// The node's side of each pod's network, seen from host-network pods.
+		rule {
+			source_labels = ["__name__", "interface"]
+			regex         = "container_network_.+;(cali|cilium|cni|lxc|nodelocaldns|tunl).*"
+			action        = "drop"
+		}
+
+		// /metrics/cadvisor has these.
+		rule {
+			source_labels = ["metrics_path", "__name__"]
+			regex         = "/metrics/resource;container_(cpu_usage_seconds_total|memory_working_set_bytes|start_time_seconds)"
+			action        = "drop"
+		}
+
+		// The kubelet's own internals.
+		rule {
+			source_labels = ["__name__"]
+			regex         = "kubernetes_feature_enabled|(apiserver_(delegated_auth[nz]_request|storage_data_key_generation)|authentication_token_cache_request|dra_operations|kubelet_(http_requests|image_pull|volume_metric_collection)|prober_probe|rest_client_rate_limiter|workqueue_(queue|work))_duration_seconds_bucket|(go_(gc|sched)_.+|kubelet_topology_manager_admission_duration_ms|rest_client_(exec_plugin_certificate_rotation_age|(request|response)_size_bytes)|volume_operation_total_seconds)_bucket"
+			action        = "drop"
+		}
+
+		// Every second bucket of these two is enough.
+		rule {
+			source_labels = ["__name__", "le"]
+			regex         = "(csi_operations|storage_operation_duration)_seconds_bucket;(0.25|2.5|15|25|120|600)(\\.0)?"
+			action        = "drop"
 		}
 	}
 
