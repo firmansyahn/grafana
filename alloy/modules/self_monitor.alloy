@@ -25,6 +25,14 @@
 // for the importer to wire into its `write_to` arguments. Metrics are fully
 // self-contained.
 //
+// What is left out -- more than half of Alloy's series about itself repeat the
+// same internals for every scrape, remote_write and module: service discovery
+// mechanisms that are not in use, connection counters, WAL internals, buckets
+// of internal latencies. The metrics pipeline drops those unless
+// metrics_drop_unused is false. What this repository's rules and dashboards
+// and Alloy's own mixin read is kept, and Alloy still serves the rest on its
+// /metrics.
+//
 // Delivery -- per signal, embedded sink or <signal>_forward_to, mutually
 // exclusive, as in host_metrics:
 //   - Default: the embedded prometheus.remote_write, loki.write and
@@ -152,6 +160,12 @@ declare "default" {
 		default  = "debug"
 	}
 
+	argument "metrics_drop_unused" {
+		comment  = "Drop the self-metrics under \"What is left out\" in the header (default: true). Set false to ship all of them."
+		optional = true
+		default  = true
+	}
+
 	// ----- Metrics: fully self-contained -------------------------------------
 	// Self-internal metrics (loki_process_dropped_lines_total, remote_write
 	// queue/failure counters, otelcol receiver refusals, WAL state, etc.).
@@ -159,10 +173,30 @@ declare "default" {
 
 	prometheus.scrape "alloy" {
 		targets    = prometheus.exporter.self.alloy.targets
-		forward_to = coalesce(argument.metrics_forward_to.value, [prometheus.remote_write.alloy.receiver])
+		forward_to = {
+			"true"  = [prometheus.relabel.unused.receiver],
+			"false" = coalesce(argument.metrics_forward_to.value, [prometheus.remote_write.alloy.receiver]),
+		}[string.format("%t", argument.metrics_drop_unused.value)]
 
 		clustering {
 			enabled = false
+		}
+	}
+
+	// See "What is left out" in the header.
+	prometheus.relabel "unused" {
+		forward_to = coalesce(argument.metrics_forward_to.value, [prometheus.remote_write.alloy.receiver])
+
+		rule {
+			source_labels = ["__name__"]
+			regex         = "alloy_(component_graph_connection|fanout_mapping_store_.+)|http_(client|server)_(request|response)_body_size_bytes_.+|(loki_rules_loki|mimir_rules_mimir)_client_request_duration_seconds_bucket|loki_write_batch_size_bytes_.+|net_conntrack_dialer_.+|otelcol_processor_internal_duration_seconds_.+|(prometheus|pyroscope)_fanout_latency_.+|remotecfg_.+"
+			action        = "drop"
+		}
+
+		rule {
+			source_labels = ["__name__"]
+			regex         = "prometheus_(remote_storage_((exemplars|histograms)_.+|metadata_(failed_|retried_)?total)|(sd|tsdb_wal|wal_watcher)_.+|target_(interval_length|metadata_cache|reload_length|scrape_duration|sync)_.+|target_scrape_pool(_exceeded_.+|_reloads.*|_symboltable_items|_sync_total|_target_limit|s_.+))"
+			action        = "drop"
 		}
 	}
 

@@ -320,6 +320,20 @@ declare "unix" {
 // existing dashboards and alerts keep working: job="kubelet" on all four
 // endpoints, distinguished by an explicit metrics_path label.
 //
+// What is left out:
+//   A kubelet exposes far more than dashboards and alerts read, most of it once
+//   per container. Unless drop_unused is false, this declare drops
+//     - what kube-prometheus-stack drops from its own kubelet scrape, such as
+//       cgroups that belong to no pod and the CNI's interfaces. Two of its
+//       choices are kept, because dashboards and Mimir's own alerts read them:
+//       container_cpu_cfs_throttled_seconds_total and
+//       container_spec_memory_limit_bytes.
+//     - the container metrics that /metrics/resource repeats from
+//       /metrics/cadvisor. With both, a sum over
+//       container_memory_working_set_bytes counts every container twice.
+//     - kubernetes_feature_enabled, and the buckets of histograms about the
+//       kubelet's own internals. Their _sum and _count stay.
+//
 // Requirements:
 //   - RBAC: get/list/watch on nodes and nodes/metrics. The Alloy Helm chart
 //     grants both by default via rbac.clusterRules.
@@ -383,6 +397,12 @@ declare "kubelet" {
 	// an explicit false and always skip verification.
 	argument "insecure_skip_verify" {
 		comment  = "Skip verification of the kubelet serving certificate (default: true). The kubelet self-signs unless the cluster runs with serverTLSBootstrap, so the service account CA does not validate it — this is why kube-prometheus-stack also defaults to true. Set false only where kubelet certs are signed by the cluster CA."
+		optional = true
+		default  = true
+	}
+
+	argument "drop_unused" {
+		comment  = "Drop the series under \"What is left out\" in the header (default: true). Set false to ship everything the kubelet exposes."
 		optional = true
 		default  = true
 	}
@@ -473,7 +493,10 @@ declare "kubelet" {
 
 	prometheus.scrape "kubelet" {
 		targets    = discovery.relabel.kubelet.output
-		forward_to = coalesce(argument.forward_to.value, [prometheus.remote_write.default.receiver])
+		forward_to = {
+			"true"  = [prometheus.relabel.unused.receiver],
+			"false" = coalesce(argument.forward_to.value, [prometheus.remote_write.default.receiver]),
+		}[string.format("%t", argument.drop_unused.value)]
 
 		job_name     = "kubelet"
 		metrics_path = "/metrics"
@@ -501,7 +524,10 @@ declare "kubelet" {
 
 	prometheus.scrape "cadvisor" {
 		targets    = discovery.relabel.cadvisor.output
-		forward_to = coalesce(argument.forward_to.value, [prometheus.remote_write.default.receiver])
+		forward_to = {
+			"true"  = [prometheus.relabel.unused.receiver],
+			"false" = coalesce(argument.forward_to.value, [prometheus.remote_write.default.receiver]),
+		}[string.format("%t", argument.drop_unused.value)]
 
 		job_name     = "kubelet"
 		metrics_path = "/metrics/cadvisor"
@@ -525,7 +551,10 @@ declare "kubelet" {
 
 	prometheus.scrape "probes" {
 		targets    = discovery.relabel.probes.output
-		forward_to = coalesce(argument.forward_to.value, [prometheus.remote_write.default.receiver])
+		forward_to = {
+			"true"  = [prometheus.relabel.unused.receiver],
+			"false" = coalesce(argument.forward_to.value, [prometheus.remote_write.default.receiver]),
+		}[string.format("%t", argument.drop_unused.value)]
 
 		job_name     = "kubelet"
 		metrics_path = "/metrics/probes"
@@ -549,7 +578,10 @@ declare "kubelet" {
 
 	prometheus.scrape "resource" {
 		targets    = discovery.relabel.resource.output
-		forward_to = coalesce(argument.forward_to.value, [prometheus.remote_write.default.receiver])
+		forward_to = {
+			"true"  = [prometheus.relabel.unused.receiver],
+			"false" = coalesce(argument.forward_to.value, [prometheus.remote_write.default.receiver]),
+		}[string.format("%t", argument.drop_unused.value)]
 
 		job_name     = "kubelet"
 		metrics_path = "/metrics/resource"
@@ -568,6 +600,59 @@ declare "kubelet" {
 
 		clustering {
 			enabled = false
+		}
+	}
+
+	// See "What is left out" in the header.
+	prometheus.relabel "unused" {
+		forward_to = coalesce(argument.forward_to.value, [prometheus.remote_write.default.receiver])
+
+		// Cgroups that belong to no pod: slices, system services, the root.
+		rule {
+			source_labels = ["metrics_path", "id", "pod"]
+			regex         = "/metrics/cadvisor;.+;"
+			action        = "drop"
+		}
+
+		rule {
+			source_labels = ["__name__"]
+			regex         = "container_(blkio_device_usage_total|cpu_(load_average_10s|load_d_average_10s|system_seconds_total|user_seconds_total)|file_descriptors|fs_(io_current|io_time_seconds_total|io_time_weighted_seconds_total|reads_merged_total|sector_reads_total|sector_writes_total|writes_merged_total)|memory_mapped_file|spec_(cpu_.+|memory_(reservation|swap)_limit_bytes)|tasks_state|threads_max|ulimits_soft)"
+			action        = "drop"
+		}
+
+		// scope="container" has the container's own.
+		rule {
+			source_labels = ["__name__", "scope"]
+			regex         = "container_memory_failures_total;hierarchy"
+			action        = "drop"
+		}
+
+		// The node's side of each pod's network, seen from host-network pods.
+		rule {
+			source_labels = ["__name__", "interface"]
+			regex         = "container_network_.+;(cali|cilium|cni|lxc|nodelocaldns|tunl).*"
+			action        = "drop"
+		}
+
+		// /metrics/cadvisor has these.
+		rule {
+			source_labels = ["metrics_path", "__name__"]
+			regex         = "/metrics/resource;container_(cpu_usage_seconds_total|memory_working_set_bytes|start_time_seconds)"
+			action        = "drop"
+		}
+
+		// The kubelet's own internals.
+		rule {
+			source_labels = ["__name__"]
+			regex         = "kubernetes_feature_enabled|(apiserver_(delegated_auth[nz]_request|storage_data_key_generation)|authentication_token_cache_request|dra_operations|kubelet_(http_requests|image_pull|volume_metric_collection)|prober_probe|rest_client_rate_limiter|workqueue_(queue|work))_duration_seconds_bucket|(go_(gc|sched)_.+|kubelet_topology_manager_admission_duration_ms|rest_client_(exec_plugin_certificate_rotation_age|(request|response)_size_bytes)|volume_operation_total_seconds)_bucket"
+			action        = "drop"
+		}
+
+		// Every second bucket of these two is enough.
+		rule {
+			source_labels = ["__name__", "le"]
+			regex         = "(csi_operations|storage_operation_duration)_seconds_bucket;(0.25|2.5|15|25|120|600)(\\.0)?"
+			action        = "drop"
 		}
 	}
 
@@ -602,7 +687,8 @@ declare "kubelet" {
 // control_plane
 //
 // Scrape the LOCAL node's kube-controller-manager (:10257), kube-scheduler
-// (:10259) and etcd (:2381), and remote-write them under a single tenant.
+// (:10259) and etcd (:2381), check when the certificates of its API server and
+// etcd expire, and remote-write it all under a single tenant.
 // Yields no targets on nodes that are not control-plane nodes, so it is safe
 // to instantiate once across a DaemonSet covering the whole cluster.
 //
@@ -711,6 +797,34 @@ declare "kubelet" {
 //   127.0.0.1:2381), which needs no bind change at all — at the cost of
 //   granting that collector hostNetwork.
 //
+// CERTIFICATES:
+//   kubeadm's certificates last one year. Only `kubeadm certs renew` and
+//   `kubeadm upgrade` renew them, and only on the node they run on, so one
+//   control-plane node can be missed. Once they expire, clients refuse the API
+//   server and etcd's members refuse each other. To see that coming, this
+//   declare opens a TLS connection to the node's own API server (:6443) and
+//   etcd client port (:2379), and reports what each of them presents:
+//
+//     probe_ssl_earliest_cert_expiry   when it expires, as a Unix timestamp
+//     probe_success                    0 if there was no TLS handshake: the
+//                                      component is down, or out of reach
+//
+//   Both carry job="kube-certificates" and certificate="kube-apiserver" or
+//   "etcd". The connection needs no credentials, and no bind change either:
+//   both ports listen on the node IP by default. etcd logs each one as a
+//   rejected connection, because it comes without a client certificate, so
+//   they are two minutes apart.
+//
+//   Client certificates are not covered, because no port presents them:
+//   admin.conf and the other kubeconfigs, front-proxy-client and so on.
+//   `kubeadm certs renew all` renews them along with the two above, so they
+//   normally expire on the same day. A copy of admin.conf kept elsewhere is
+//   not renewed by anything.
+//
+// Leaving something out: set its port to "". That suits a component whose
+// metrics port stays on loopback, where every scrape would fail, or an etcd
+// that runs outside the cluster.
+//
 // Label shape matches what prometheus-operator produced —
 // job="kube-controller-manager", job="kube-scheduler" and job="kube-etcd" —
 // so existing dashboards and alerts keep working.
@@ -721,6 +835,8 @@ declare "kubelet" {
 //   - K8S_NODE_NAME exposed to the collector (the Grafana Alloy Helm chart
 //     injects this automatically from spec.nodeName); or pass node_name.
 //   - Control-plane nodes labelled node-role.kubernetes.io/control-plane.
+//   - For the certificates: the API server and etcd ports of the node have to
+//     be reachable from the collector's pod.
 //
 // Alerting note — do not count targets:
 //   Each control-plane pod scrapes only its own node, so a member that stops
@@ -786,23 +902,36 @@ declare "control_plane" {
 		optional = true
 	}
 	// Ports are strings so they can be concatenated straight into the
-	// __address__ replacement below without a formatting function.
+	// __address__ replacement below without a formatting function. "" leaves
+	// that one out.
 	argument "controller_manager_port" {
-		comment  = "kube-controller-manager secure port (default: \"10257\")"
+		comment  = "kube-controller-manager secure port (default: \"10257\"; \"\" leaves it out)"
 		optional = true
 		default  = "10257"
 	}
 
 	argument "scheduler_port" {
-		comment  = "kube-scheduler secure port (default: \"10259\")"
+		comment  = "kube-scheduler secure port (default: \"10259\"; \"\" leaves it out)"
 		optional = true
 		default  = "10259"
 	}
 
 	argument "etcd_port" {
-		comment  = "etcd metrics port (default: \"2381\"). Plain HTTP and unauthenticated by design; separate from the client (2379) and peer (2380) mTLS listeners."
+		comment  = "etcd metrics port (default: \"2381\"; \"\" leaves it out). Plain HTTP and unauthenticated by design; separate from the client (2379) and peer (2380) mTLS listeners."
 		optional = true
 		default  = "2381"
+	}
+
+	argument "apiserver_port" {
+		comment  = "API server port to read the certificate from (default: \"6443\"; \"\" leaves it out)"
+		optional = true
+		default  = "6443"
+	}
+
+	argument "etcd_client_port" {
+		comment  = "etcd client port to read the certificate from (default: \"2379\"; \"\" leaves it out)"
+		optional = true
+		default  = "2379"
 	}
 
 	argument "insecure_skip_verify" {
@@ -873,6 +1002,13 @@ declare "control_plane" {
 			target_label  = "__address__"
 			action        = "replace"
 		}
+
+		// A port of "" leaves this target out.
+		rule {
+			source_labels = ["__address__"]
+			regex         = ".+:[0-9]+"
+			action        = "keep"
+		}
 	}
 
 	discovery.relabel "scheduler" {
@@ -885,6 +1021,13 @@ declare "control_plane" {
 			target_label  = "__address__"
 			action        = "replace"
 		}
+
+		// A port of "" leaves this target out.
+		rule {
+			source_labels = ["__address__"]
+			regex         = ".+:[0-9]+"
+			action        = "keep"
+		}
 	}
 
 	discovery.relabel "etcd" {
@@ -896,6 +1039,13 @@ declare "control_plane" {
 			replacement   = "$1:" + argument.etcd_port.value
 			target_label  = "__address__"
 			action        = "replace"
+		}
+
+		// A port of "" leaves this target out.
+		rule {
+			source_labels = ["__address__"]
+			regex         = ".+:[0-9]+"
+			action        = "keep"
 		}
 	}
 
@@ -965,6 +1115,114 @@ declare "control_plane" {
 		// owner move on every rollout.
 		clustering {
 			enabled = false
+		}
+	}
+
+	// -- Certificates: see CERTIFICATES in the header -----------------------
+	discovery.relabel "apiserver_certificate" {
+		targets = discovery.relabel.local_control_plane.output
+
+		rule {
+			source_labels = ["__meta_kubernetes_node_address_InternalIP"]
+			regex         = "(.+)"
+			replacement   = "$1:" + argument.apiserver_port.value
+			target_label  = "__address__"
+		}
+
+		rule {
+			target_label = "certificate"
+			replacement  = "kube-apiserver"
+		}
+	}
+
+	discovery.relabel "etcd_certificate" {
+		targets = discovery.relabel.local_control_plane.output
+
+		rule {
+			source_labels = ["__meta_kubernetes_node_address_InternalIP"]
+			regex         = "(.+)"
+			replacement   = "$1:" + argument.etcd_client_port.value
+			target_label  = "__address__"
+		}
+
+		rule {
+			target_label = "certificate"
+			replacement  = "etcd"
+		}
+	}
+
+	discovery.relabel "certificates" {
+		targets = array.concat(
+			discovery.relabel.apiserver_certificate.output,
+			discovery.relabel.etcd_certificate.output,
+		)
+
+		// A port of "" leaves this target out.
+		rule {
+			source_labels = ["__address__"]
+			regex         = ".+:[0-9]+"
+			action        = "keep"
+		}
+
+		// The exporter wants a name for every target, and the module of the
+		// config below to probe it with.
+		rule {
+			source_labels = ["certificate"]
+			target_label  = "name"
+		}
+
+		rule {
+			target_label = "module"
+			replacement  = "tls"
+		}
+	}
+
+	prometheus.exporter.blackbox "certificates" {
+		targets = discovery.relabel.certificates.output
+
+		// Only the handshake and the certificate matter here. Without
+		// insecure_skip_verify an expired certificate would fail the probe
+		// instead of reporting its date.
+		config = "{modules: {tls: {prober: tcp, timeout: 5s, tcp: {tls: true, tls_config: {insecure_skip_verify: true}}}}}"
+	}
+
+	// The exporter puts its own job and instance on the targets.
+	discovery.relabel "certificate_probes" {
+		targets = prometheus.exporter.blackbox.certificates.targets
+
+		rule {
+			target_label = "job"
+			replacement  = "kube-certificates"
+		}
+
+		rule {
+			source_labels = ["node"]
+			target_label  = "instance"
+		}
+	}
+
+	prometheus.scrape "certificates" {
+		targets    = discovery.relabel.certificate_probes.output
+		forward_to = [prometheus.relabel.certificates.receiver]
+
+		scrape_interval = "2m"
+		scrape_timeout  = "10s"
+
+		// Local node only — do not distribute across the cluster.
+		clustering {
+			enabled = false
+		}
+	}
+
+	// The exporter's other metrics, such as how long each step of the probe
+	// took, say nothing about the certificate.
+	prometheus.relabel "certificates" {
+		forward_to = coalesce(argument.forward_to.value, [prometheus.remote_write.default.receiver])
+
+		rule {
+			source_labels = ["__name__"]
+			regex         = "probe_(ssl_earliest_cert_expiry|success)"
+			action        = "keep"
 		}
 	}
 

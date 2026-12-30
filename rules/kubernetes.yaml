@@ -1,0 +1,567 @@
+# kubernetes -- alerting rules for Kubernetes clusters: nodes, pods, workloads,
+# persistent volumes and the control plane.
+#
+# Where the metrics come from:
+#   - kube-state-metrics, scraped through its ServiceMonitor by
+#     k8s_metrics.kubernetes: nodes, pods, workloads, jobs.
+#   - host_metrics.kubelet: persistent volumes.
+#   - host_metrics.control_plane: certificates and etcd.
+# A rule whose metrics a cluster does not send stays silent there.
+# KubeStateMetricsMissing notices when kube-state-metrics' stop.
+#
+# A Prometheus Operator PrometheusRule. Applied to a tenant's namespace, it is
+# synced into that tenant's Mimir ruler by alloy/modules/k8s_alerts.alloy (it
+# has no grafana.com/rules-type label, so it goes to Mimir only). Outside the
+# cluster, load the same groups with mimirtool, as the README shows. Loading
+# rules only evaluates them: the tenant's Alertmanager still needs a route that
+# delivers them somewhere. Every rule carries component: kubernetes for that.
+#
+# Shared tenants. The ruler evaluates a rule over the whole tenant, so one copy
+# covers every cluster that writes to it: every rule keeps the clusters apart by
+# cluster_name. Load it once per tenant, or let each cluster sync its own copy
+# with k8s_alert.metrics_scoped. Synced by several clusters with
+# k8s_alert.metrics, every alert fires once per copy.
+#
+# Labels. A kube-state-metrics series carries the labels of its own target
+# beside those of the object it describes: instance, service and endpoint, and
+# for an object without a pod or namespace of its own, those of the
+# kube-state-metrics pod. So every rule on them aggregates by exactly what names
+# the object. Alerts about a node carry its name as instance too, like
+# everything else from that host, which lets an Alertmanager inhibit one with
+# the other. The summary names the object; the description is the same for every
+# alert of a rule, so a notification about ten pods needs it once.
+#
+# One alert per problem. The pod rules exclude each other: a pod that cannot
+# pull its image is reported as that, not as pending and not ready as well. So
+# there is no "some replicas are missing" alert, only KubeWorkloadUnavailable
+# once none is left.
+#
+# etcd. The rules here select job="kube-etcd", the job of
+# host_metrics.control_plane. The etcd rules in postgres-metrics.yaml match any
+# job with etcd in its name, this one included: with both files in one tenant, a
+# problem in a cluster's own etcd raises an alert from each.
+#
+# Severity: critical means clients are failing, or will on the next fault;
+# warning means degraded, act within hours.
+#
+# Checked with promtool check rules, and promtool test rules with a firing case
+# for every rule plus the non-firing ones that matter: a pod another rule covers,
+# the pods of a node that is down, a CronJob that failed once and recovered. The
+# tests are in tests/kubernetes.test.yaml; rules/test.sh runs both. Every
+# expression was also evaluated in Mimir over a week of live data from several
+# clusters.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: kubernetes
+spec:
+  groups:
+    - name: kubernetes.nodes
+      rules:
+        # kube-state-metrics reads the condition from the API server and runs on
+        # another node, so this still works for a node that can no longer report
+        # anything itself.
+        - alert: KubeNodeNotReady
+          expr: |
+            label_replace(
+              max by (cluster_name, node) (kube_node_status_condition{condition="Ready", status="true"}) == 0,
+              "instance", "$1", "node", "(.+)"
+            )
+          for: 5m
+          labels:
+            severity: critical
+            component: kubernetes
+          annotations:
+            summary: "Node {{ $labels.node }} is not ready"
+            description: >-
+              The kubelet has stopped reporting, or reports that it cannot run
+              pods. Most of the node's pods are started elsewhere after 5 minutes;
+              those of a StatefulSet or with a local volume are not. A
+              control-plane node keeps its etcd vote while it is gone, so a cluster
+              with three of them stops when a second one fails. Check the host
+              first, then the kubelet's log.
+
+        - alert: KubeNodePressure
+          expr: |
+            label_replace(
+              max by (cluster_name, node, condition) (
+                kube_node_status_condition{condition=~"DiskPressure|MemoryPressure|PIDPressure", status="true"}
+              ) == 1,
+              "instance", "$1", "node", "(.+)"
+            )
+          for: 10m
+          labels:
+            severity: warning
+            component: kubernetes
+          annotations:
+            summary: "Node {{ $labels.node }} reports {{ $labels.condition }}"
+            description: >-
+              The kubelet is short of disk, memory or process IDs. It evicts pods
+              to get some back and takes no new ones until it has.
+
+        # Without kube-state-metrics every other rule on its metrics is blind.
+        # Looks back 7 days; the 1h subquery step keeps that cheap.
+        - alert: KubeStateMetricsMissing
+          expr: |
+            group by (cluster_name) (last_over_time(kube_node_info[7d:1h]))
+            unless on (cluster_name)
+            kube_node_info
+          for: 15m
+          labels:
+            severity: warning
+            component: kubernetes
+          annotations:
+            summary: "No object metrics from cluster {{ $labels.cluster_name }}"
+            description: >-
+              kube-state-metrics has reported nothing for 20 minutes, although it
+              did within the last 7 days. Until it is back, no alert about this
+              cluster's nodes, pods, workloads or jobs can fire. Check its pod and
+              the Alloy that scrapes it.
+
+    - name: kubernetes.pods
+      rules:
+        # The kubelet waits up to 5 minutes between restarts and shows
+        # CrashLoopBackOff only while it waits, hence max_over_time.
+        - alert: KubeContainerCrashLooping
+          expr: |
+            max by (cluster_name, namespace, pod, container) (
+              max_over_time(kube_pod_container_status_waiting_reason{reason="CrashLoopBackOff"}[5m])
+              or
+              max_over_time(kube_pod_init_container_status_waiting_reason{reason="CrashLoopBackOff"}[5m])
+            ) == 1
+          for: 15m
+          labels:
+            severity: warning
+            component: kubernetes
+          annotations:
+            summary: "{{ $labels.container }} in {{ $labels.namespace }}/{{ $labels.pod }} keeps crashing"
+            description: >-
+              The container has been in CrashLoopBackOff for 15 minutes: it exits
+              shortly after every start. kubectl logs --previous shows its last
+              output, kubectl describe pod its exit code.
+
+        # A container that runs for a while before it dies never stays in
+        # CrashLoopBackOff long enough for the rule above. Counting the hours
+        # with a restart, not the restarts, leaves out one that crashed a few
+        # times in a row and recovered.
+        - alert: KubeContainerKeepsRestarting
+          expr: |
+            count_over_time((
+              max by (cluster_name, namespace, pod, container) (
+                increase(kube_pod_container_status_restarts_total[1h])
+              ) > 0
+            )[6h:1h]) >= 4
+          for: 1h
+          labels:
+            severity: warning
+            component: kubernetes
+          annotations:
+            summary: "{{ $labels.container }} in {{ $labels.namespace }}/{{ $labels.pod }} restarted in {{ $value }} of the last 6 hours"
+            description: >-
+              The container runs for a while, stops, and is started again, over and
+              over. Common causes are a failing liveness probe, a memory limit that
+              is reached slowly, and for controllers a lost leader lease, which
+              points at a slow API server or etcd when several of them restart.
+              kubectl logs --previous shows its last output.
+
+        # Every reason to wait other than starting up and crashing. The reason
+        # changes back and forth (ErrImagePull, ImagePullBackOff), so it is not
+        # part of the alert.
+        - alert: KubeContainerCannotStart
+          expr: |
+            max by (cluster_name, namespace, pod, container) (
+              max_over_time(kube_pod_container_status_waiting_reason{reason!~"ContainerCreating|PodInitializing|CrashLoopBackOff"}[5m])
+              or
+              max_over_time(kube_pod_init_container_status_waiting_reason{reason!~"ContainerCreating|PodInitializing|CrashLoopBackOff"}[5m])
+            ) == 1
+          for: 15m
+          labels:
+            severity: warning
+            component: kubernetes
+          annotations:
+            summary: "{{ $labels.container }} in {{ $labels.namespace }}/{{ $labels.pod }} cannot start"
+            description: >-
+              Its image cannot be pulled (a wrong name or tag, no credentials, a
+              registry that is down), or the ConfigMap or Secret it refers to does
+              not exist. kubectl describe pod shows which.
+
+        - alert: KubeContainerOOMKilled
+          expr: |
+            max by (cluster_name, namespace, pod, container) (increase(kube_pod_container_status_restarts_total[1h])) > 0
+            and
+            max by (cluster_name, namespace, pod, container) (kube_pod_container_status_last_terminated_reason{reason="OOMKilled"}) == 1
+          labels:
+            severity: warning
+            component: kubernetes
+          annotations:
+            summary: "{{ $labels.container }} in {{ $labels.namespace }}/{{ $labels.pod }} was killed for its memory"
+            description: >-
+              The container went over its memory limit within the last hour and was
+              restarted. Find what makes it grow, or raise the limit.
+
+        - alert: KubePodPending
+          expr: |
+            max by (cluster_name, namespace, pod) (kube_pod_status_phase{phase="Pending"}) == 1
+            unless on (cluster_name, namespace, pod)
+            (
+              max_over_time(kube_pod_container_status_waiting_reason{reason!~"ContainerCreating|PodInitializing"}[5m])
+              or
+              max_over_time(kube_pod_init_container_status_waiting_reason{reason!~"ContainerCreating|PodInitializing"}[5m])
+            )
+          for: 15m
+          labels:
+            severity: warning
+            component: kubernetes
+          annotations:
+            summary: "Pod {{ $labels.namespace }}/{{ $labels.pod }} is stuck in Pending"
+            description: >-
+              For 15 minutes no node has had room for the pod, one of its volumes
+              cannot be attached or mounted, or an init container has not finished.
+              The events in kubectl describe pod say which.
+
+        # Leaves out pods with a container one of the rules above covers, and
+        # the pods of a node that is down, which KubeNodeNotReady covers.
+        - alert: KubePodNotReady
+          expr: |
+            (
+              max by (cluster_name, namespace, pod) (kube_pod_status_ready{condition="false"}) == 1
+              and
+              max by (cluster_name, namespace, pod) (kube_pod_status_phase{phase="Running"}) == 1
+            )
+            unless on (cluster_name, namespace, pod)
+            (
+              max_over_time(kube_pod_container_status_waiting_reason[5m])
+              or
+              max_over_time(kube_pod_init_container_status_waiting_reason[5m])
+            )
+            unless on (cluster_name, namespace, pod)
+            (
+              kube_pod_info
+              and on (cluster_name, node)
+              max by (cluster_name, node) (kube_node_status_condition{condition="Ready", status="true"}) == 0
+            )
+          for: 15m
+          labels:
+            severity: warning
+            component: kubernetes
+          annotations:
+            summary: "Pod {{ $labels.namespace }}/{{ $labels.pod }} runs but is not ready"
+            description: >-
+              Its containers run, but its readiness probe has failed for 15
+              minutes, so no Service sends it traffic. The events in kubectl
+              describe pod show the probe's error; the pod's log usually shows what
+              it waits for.
+
+    - name: kubernetes.workloads
+      rules:
+        - alert: KubeWorkloadUnavailable
+          expr: |
+            label_replace(
+              max by (cluster_name, namespace, deployment) (kube_deployment_status_replicas_available) == 0
+              and
+              max by (cluster_name, namespace, deployment) (kube_deployment_spec_replicas) > 0,
+              "workload", "Deployment $1", "deployment", "(.+)"
+            )
+            or
+            label_replace(
+              max by (cluster_name, namespace, statefulset) (kube_statefulset_status_replicas_ready) == 0
+              and
+              max by (cluster_name, namespace, statefulset) (kube_statefulset_replicas) > 0,
+              "workload", "StatefulSet $1", "statefulset", "(.+)"
+            )
+            or
+            label_replace(
+              max by (cluster_name, namespace, daemonset) (kube_daemonset_status_number_ready) == 0
+              and
+              max by (cluster_name, namespace, daemonset) (kube_daemonset_status_desired_number_scheduled) > 0,
+              "workload", "DaemonSet $1", "daemonset", "(.+)"
+            )
+          for: 5m
+          labels:
+            severity: critical
+            component: kubernetes
+          annotations:
+            summary: "{{ $labels.workload }} in {{ $labels.namespace }} has no pod that is ready"
+            description: >-
+              It should have at least one, and has had none for 5 minutes, so
+              whatever it serves is down. The alerts about its pods, or kubectl
+              describe on the workload and its pods, say why.
+
+        # Pods that exist and fail have alerts of their own; these were never
+        # created, so there is nothing to alert on. A StatefulSet creates its
+        # pods one after the other, so it only counts once those it has are
+        # ready.
+        - alert: KubePodsNotCreated
+          expr: |
+            label_replace(
+              max by (cluster_name, namespace, deployment) (kube_deployment_spec_replicas)
+              > max by (cluster_name, namespace, deployment) (kube_deployment_status_replicas),
+              "workload", "Deployment $1", "deployment", "(.+)"
+            )
+            or
+            label_replace(
+              max by (cluster_name, namespace, statefulset) (kube_statefulset_replicas)
+              > max by (cluster_name, namespace, statefulset) (kube_statefulset_status_replicas)
+              and
+              max by (cluster_name, namespace, statefulset) (kube_statefulset_status_replicas)
+              == max by (cluster_name, namespace, statefulset) (kube_statefulset_status_replicas_ready),
+              "workload", "StatefulSet $1", "statefulset", "(.+)"
+            )
+            or
+            label_replace(
+              max by (cluster_name, namespace, daemonset) (kube_daemonset_status_desired_number_scheduled)
+              > max by (cluster_name, namespace, daemonset) (kube_daemonset_status_current_number_scheduled),
+              "workload", "DaemonSet $1", "daemonset", "(.+)"
+            )
+          for: 15m
+          labels:
+            severity: warning
+            component: kubernetes
+          annotations:
+            summary: "{{ $labels.workload }} in {{ $labels.namespace }} cannot create all of its {{ $value }} pods"
+            description: >-
+              Some of its pods have not been created for 15 minutes. Something
+              refuses them: a resource quota, Pod Security, an admission webhook
+              that is down, or a service account that does not exist. The events in
+              kubectl describe on the workload, or on a Deployment's ReplicaSet,
+              have the error.
+
+        # The value is when the last failed run started. A CronJob's runs are
+        # named <cronjob>-<minutes since 1970>; without the number, all of them
+        # make one alert. That ends when a later run succeeds, or a day after the
+        # failure, because failed Jobs are kept for much longer than that.
+        - alert: KubeJobFailed
+          expr: |
+            max by (cluster_name, namespace, workload) (
+              label_replace(
+                kube_job_status_start_time
+                and on (cluster_name, namespace, job_name)
+                kube_job_failed{condition="true"} == 1,
+                "workload", "Job $1", "job_name", "(.+?)(-[0-9]{8,})?"
+              )
+            )
+            > on (cluster_name, namespace, workload)
+            (
+              max by (cluster_name, namespace, workload) (
+                label_replace(kube_cronjob_status_last_successful_time, "workload", "Job $1", "cronjob", "(.+)")
+              )
+              or
+              max by (cluster_name, namespace, workload) (
+                label_replace(kube_job_status_start_time, "workload", "Job $1", "job_name", "(.+?)(-[0-9]{8,})?")
+              ) * 0
+            )
+            > time() - 24 * 3600
+          for: 1m
+          labels:
+            severity: warning
+            component: kubernetes
+          annotations:
+            summary: "{{ $labels.workload }} in {{ $labels.namespace }} failed"
+            description: >-
+              The Job gave up after its retries or ran into its deadline, and a
+              CronJob's next run has not succeeded since. The logs of the Job's
+              pods say why, as long as Kubernetes keeps them.
+
+    - name: kubernetes.storage
+      rules:
+        # A volume mounted on several nodes is reported by each of them.
+        - alert: KubePersistentVolumeAlmostFull
+          expr: |
+            min by (cluster_name, namespace, persistentvolumeclaim) (
+              kubelet_volume_stats_available_bytes / kubelet_volume_stats_capacity_bytes
+            ) < 0.1
+          for: 15m
+          labels:
+            severity: warning
+            component: kubernetes
+          annotations:
+            summary: "Volume {{ $labels.namespace }}/{{ $labels.persistentvolumeclaim }} has {{ $value | humanizePercentage }} free"
+            description: >-
+              Once a volume is full its pod fails to write, and a database usually
+              stops and does not start again. Clean it up, or raise the claim's
+              storage request if its StorageClass allows expansion.
+        - alert: KubePersistentVolumeAlmostFull
+          expr: |
+            min by (cluster_name, namespace, persistentvolumeclaim) (
+              kubelet_volume_stats_available_bytes / kubelet_volume_stats_capacity_bytes
+            ) < 0.05
+          for: 5m
+          labels:
+            severity: critical
+            component: kubernetes
+          annotations:
+            summary: "Volume {{ $labels.namespace }}/{{ $labels.persistentvolumeclaim }} has {{ $value | humanizePercentage }} free"
+            description: >-
+              Once a volume is full its pod fails to write, and a database usually
+              stops and does not start again. Clean it up, or raise the claim's
+              storage request if its StorageClass allows expansion.
+
+        - alert: KubePersistentVolumeFillingUp
+          expr: |
+            min by (cluster_name, namespace, persistentvolumeclaim) (
+              kubelet_volume_stats_available_bytes / kubelet_volume_stats_capacity_bytes < 0.2
+              and
+              predict_linear(kubelet_volume_stats_available_bytes[6h], 24 * 3600) < 0
+            )
+          for: 1h
+          labels:
+            severity: warning
+            component: kubernetes
+          annotations:
+            summary: "Volume {{ $labels.namespace }}/{{ $labels.persistentvolumeclaim }} is filling up, {{ $value | humanizePercentage }} free"
+            description: >-
+              At the rate of the last 6 hours the volume is full within a day.
+              Clean it up, or raise the claim's storage request if its StorageClass
+              allows expansion.
+
+        # Filesystems without a fixed number of inodes, such as CephFS, report 0 of
+        # 0, which is below no threshold.
+        - alert: KubePersistentVolumeInodesLow
+          expr: |
+            min by (cluster_name, namespace, persistentvolumeclaim) (
+              kubelet_volume_stats_inodes_free / kubelet_volume_stats_inodes
+            ) < 0.05
+          for: 30m
+          labels:
+            severity: warning
+            component: kubernetes
+          annotations:
+            summary: "Volume {{ $labels.namespace }}/{{ $labels.persistentvolumeclaim }} has {{ $value | humanizePercentage }} of its inodes left"
+            description: >-
+              Without a free inode no new file can be created, however much space
+              is left. Usually millions of small files that nothing cleans up.
+
+    - name: kubernetes.control-plane
+      rules:
+        # The value is the expiry date itself, so that the summary can name it.
+        - alert: KubeCertificateExpiringSoon
+          expr: probe_ssl_earliest_cert_expiry{job="kube-certificates"} < time() + 30 * 24 * 3600
+          for: 10m
+          labels:
+            severity: warning
+            component: kubernetes
+          annotations:
+            summary: "The {{ $labels.certificate }} certificate on {{ $labels.instance }} expires on {{ $value | humanizeTimestamp }}"
+            description: >-
+              kubeadm's certificates last one year, and only kubeadm upgrade or
+              kubeadm certs renew replaces them. Once this one expires, nothing can
+              connect to the API server or etcd on this node any more. The node's
+              other certificates usually expire on the same day: kubeadm certs
+              check-expiration lists them. After renewing, restart the
+              control-plane pods, one node at a time.
+        - alert: KubeCertificateExpiringSoon
+          expr: probe_ssl_earliest_cert_expiry{job="kube-certificates"} < time() + 7 * 24 * 3600
+          for: 10m
+          labels:
+            severity: critical
+            component: kubernetes
+          annotations:
+            summary: "The {{ $labels.certificate }} certificate on {{ $labels.instance }} expires on {{ $value | humanizeTimestamp }}"
+            description: >-
+              kubeadm's certificates last one year, and only kubeadm upgrade or
+              kubeadm certs renew replaces them. Once this one expires, nothing can
+              connect to the API server or etcd on this node any more. The node's
+              other certificates usually expire on the same day: kubeadm certs
+              check-expiration lists them. After renewing, restart the
+              control-plane pods, one node at a time.
+
+        # The probe runs on the node itself, so it says nothing about a node that
+        # is down; KubeNodeNotReady does.
+        - alert: KubeControlPlaneDown
+          expr: probe_success{job="kube-certificates"} == 0
+          for: 10m
+          labels:
+            severity: critical
+            component: kubernetes
+          annotations:
+            summary: "{{ $labels.certificate }} on {{ $labels.instance }} does not answer"
+            description: >-
+              For 10 minutes the node has not been able to open a TLS connection to
+              its own API server or etcd. The others keep the cluster going for
+              now, but an etcd cluster of three stops when a second member fails.
+              Its container's log is in /var/log/pods/ on the node; crictl ps -a
+              shows whether it starts at all.
+
+        - alert: KubeEtcdNoLeader
+          expr: etcd_server_has_leader{job="kube-etcd"} == 0
+          for: 1m
+          labels:
+            severity: critical
+            component: kubernetes
+          annotations:
+            summary: "etcd on {{ $labels.instance }} has no leader"
+            description: >-
+              Without a leader etcd takes no writes, so nothing in the cluster can
+              change: no pod is scheduled and no lease renewed. Most members are
+              down, or they cannot reach each other.
+
+        - alert: KubeEtcdLeaderChanges
+          expr: increase(etcd_server_leader_changes_seen_total{job="kube-etcd"}[15m]) >= 4
+          for: 5m
+          labels:
+            severity: warning
+            component: kubernetes
+          annotations:
+            summary: "etcd on {{ $labels.instance }} saw {{ $value | printf \"%.0f\" }} leader changes in 15 minutes"
+            description: >-
+              Every election stops the API server's writes for a moment, and
+              controllers that lose their lease meanwhile restart. The cause is
+              nearly always a slow disk under etcd or a node short of CPU or
+              memory, less often the network.
+
+        - alert: KubeEtcdSlowFsync
+          expr: |
+            histogram_quantile(0.99, rate(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"}[5m])) > 0.5
+          for: 10m
+          labels:
+            severity: warning
+            component: kubernetes
+          annotations:
+            summary: "etcd on {{ $labels.instance }} needs {{ $value | humanizeDuration }} to write to disk"
+            description: >-
+              That is the 99th percentile of its WAL fsync; etcd wants less than
+              10ms. A member this slow misses heartbeats and sets off elections.
+              Give etcd's data directory a faster disk, or one it does not share.
+
+        - alert: KubeEtcdSlowCommit
+          expr: |
+            histogram_quantile(0.99, rate(etcd_disk_backend_commit_duration_seconds_bucket{job="kube-etcd"}[5m])) > 0.25
+          for: 10m
+          labels:
+            severity: warning
+            component: kubernetes
+          annotations:
+            summary: "etcd on {{ $labels.instance }} needs {{ $value | humanizeDuration }} to commit"
+            description: >-
+              That is the 99th percentile of its backend commit; etcd wants less
+              than 25ms. API requests that change something wait for it. The disk
+              under etcd's data directory is too slow or too busy.
+
+        - alert: KubeEtcdDatabaseAlmostFull
+          expr: etcd_mvcc_db_total_size_in_bytes{job="kube-etcd"} / etcd_server_quota_backend_bytes{job="kube-etcd"} > 0.8
+          for: 10m
+          labels:
+            severity: warning
+            component: kubernetes
+          annotations:
+            summary: "The etcd database on {{ $labels.instance }} is at {{ $value | humanizePercentage }} of its quota"
+            description: >-
+              At its quota etcd raises a NOSPACE alarm and refuses every write, and
+              the cluster is read-only until someone clears it. Defragment the
+              members one at a time (etcdctl defrag). If that frees little, find
+              what fills it, usually events or a controller's custom resources, or
+              raise --quota-backend-bytes.
+        - alert: KubeEtcdDatabaseAlmostFull
+          expr: etcd_mvcc_db_total_size_in_bytes{job="kube-etcd"} / etcd_server_quota_backend_bytes{job="kube-etcd"} > 0.95
+          for: 10m
+          labels:
+            severity: critical
+            component: kubernetes
+          annotations:
+            summary: "The etcd database on {{ $labels.instance }} is at {{ $value | humanizePercentage }} of its quota"
+            description: >-
+              At its quota etcd raises a NOSPACE alarm and refuses every write, and
+              the cluster is read-only until someone clears it. Defragment the
+              members one at a time (etcdctl defrag). If that frees little, find
+              what fills it, usually events or a controller's custom resources, or
+              raise --quota-backend-bytes.

@@ -1,0 +1,399 @@
+# self-monitor-alerts -- alerting rules for Alloy itself, on the metrics that
+# alloy/modules/self_monitor.alloy ships: an Alloy that stopped, a config it
+# cannot load, and data that is late, refused or lost on its way out.
+#
+# A Prometheus Operator PrometheusRule. Applied to a tenant's namespace, it is
+# synced into that tenant's Mimir ruler by alloy/modules/k8s_alerts.alloy (it
+# has no grafana.com/rules-type label, so it goes to Mimir only). It has to land
+# in the tenant self_monitor writes to. Without Kubernetes, load the same groups
+# with mimirtool, as the README shows. Loading rules only evaluates them: the
+# tenant's Alertmanager still needs a route that delivers them somewhere. Every
+# rule carries component: alloy for that.
+#
+# Shared tenants. The ruler evaluates a rule over the whole tenant, so one copy
+# covers every Alloy that writes to it, in every cluster and on plain hosts. Load
+# it once per tenant, or let each cluster sync its own copy with
+# k8s_alert.metrics_scoped. Synced by several clusters with k8s_alert.metrics,
+# every alert fires once per copy.
+#
+# What an Alloy cannot report. The rules read what each Alloy says about itself,
+# and that travels the way of everything else it sends. One that cannot write at
+# all says nothing: only AlloyInstanceDown notices. The others are about an
+# Alloy whose own metrics arrive while something else does not, such as another
+# tenant's remote_write, the logs or OTLP.
+#
+# Labels. cluster_name and instance (the node or host), and what tells one
+# pipeline of an Alloy from another: component_path and component_id, or the
+# tenant or signal. The summary names all of it; the description is the same for
+# every alert of a rule, so a notification about ten nodes needs it once.
+#
+# Severity: all warnings. A failing Alloy costs data, not service; what makes it
+# urgent is that other alerts go blind with it.
+#
+# Checked with promtool check rules, and promtool test rules with a firing case
+# for every rule plus the non-firing ones that matter. The tests are in
+# tests/self-monitor-alerts.test.yaml; rules/test.sh runs both. Every expression
+# was also evaluated in Mimir over a week of live data from Alloy v1.19 to v1.23.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: self-monitor-alerts
+spec:
+  groups:
+    - name: self-monitor-alerts.health
+      rules:
+        # An Alloy is known in two ways: it reported in the last 7 days, or it
+        # should run on a node the Kubernetes API lists. The second also finds
+        # one that has been silent for longer, or has never reported. It only
+        # counts in clusters that run Alloy on their nodes, with the node name as
+        # instance. The 1h subquery step keeps the 7-day look-back cheap.
+        - alert: AlloyInstanceDown
+          expr: |
+            (
+              group by (cluster_name, instance) (last_over_time(alloy_build_info{job="integrations/self"}[7d:1h]))
+              or
+              group by (cluster_name, instance) (
+                label_replace(kube_node_info, "instance", "$1", "node", "(.+)")
+                and on (cluster_name)
+                (
+                  alloy_build_info{job="integrations/self"}
+                  and on (cluster_name, instance)
+                  label_replace(kube_node_info, "instance", "$1", "node", "(.+)")
+                )
+              )
+            )
+            unless on (cluster_name, instance)
+            alloy_build_info{job="integrations/self"}
+          for: 10m
+          labels:
+            severity: warning
+            component: alloy
+          annotations:
+            summary: "Nothing from the Alloy on {{ $labels.instance }}"
+            description: >-
+              It has not reported for 15 minutes, although it did within the last 7
+              days or belongs on this node. Everything it collects is missing too,
+              and so are the alerts on that. The host is down, the Alloy is not
+              running, or all its writes are refused: its log says so. An Alloy
+              removed on purpose keeps this firing for up to 7 days; silence it.
+
+        # Alloy keeps running its last good config, so nothing else shows this.
+        - alert: AlloyConfigReloadFailing
+          expr: alloy_config_last_load_successful{job="integrations/self"} == 0
+          for: 10m
+          labels:
+            severity: warning
+            component: alloy
+          annotations:
+            summary: "Alloy on {{ $labels.instance }} cannot load its config"
+            description: >-
+              It still runs the last config that worked, so data keeps arriving,
+              but no change since then has taken effect, and it will not start
+              again with this one. Usually a config that uses a module argument the
+              imported module does not have yet. The Alloy log has the error.
+
+        # The metric counts components per controller (the root config, or one
+        # module instance), and names no component. unhealthy_components lists the
+        # controllers; the log has the component (component_id, or config_id for
+        # an import). Rule sync is left out: a component that failed once keeps
+        # its unhealthy flag after another node has taken over the sync, so
+        # AlloyRuleSyncFailing looks at the sync itself.
+        - alert: AlloyComponentsUnhealthy
+          expr: |
+            sum by (cluster_name, instance) (
+              alloy_component_controller_running_components{job="integrations/self", health_type!="healthy", controller_id!~"k8s_alerts?[.].*"}
+            ) > 0
+          for: 15m
+          labels:
+            severity: warning
+            component: alloy
+          annotations:
+            summary: "Alloy on {{ $labels.instance }} has {{ $value }} unhealthy component(s)"
+            description: >-
+              A component fails while the rest keeps running, so what is missing is
+              one signal, not all of them. In the root config it is most often the
+              import.git blocks: one failed pull marks every import unhealthy until
+              the next one, while the modules already loaded keep running. The
+              Alloy log names the component and has the error.
+            unhealthy_components: |-
+              {{- range $i, $s := query (printf "sum by (controller_id, health_type) (alloy_component_controller_running_components{job=\"integrations/self\", cluster_name=%q, instance=%q, health_type!=\"healthy\", controller_id!~\"k8s_alerts?[.].*\"}) > 0" $labels.cluster_name $labels.instance) -}}
+              {{- if $i }}{{ "\n" }}{{ end -}}
+              {{- with $s.Labels.controller_id }}module {{ . }}{{ else }}root config{{ end }}: {{ printf "%.0f" $s.Value }} {{ $s.Labels.health_type }}
+              {{- end -}}
+
+        # Compared with the number of Alloys that report, not with each other:
+        # when a cluster splits in equal halves, every node sees the same number
+        # of peers. The value is how many nodes see too few.
+        - alert: AlloyClusterRingSplit
+          expr: |
+            count by (cluster_name) (
+              sum by (cluster_name, instance) (cluster_node_peers{job="integrations/self"})
+              < on (cluster_name) group_left ()
+              count by (cluster_name) (count by (cluster_name, instance) (cluster_node_peers{job="integrations/self"}))
+            )
+          for: 15m
+          labels:
+            severity: warning
+            component: alloy
+          annotations:
+            summary: "{{ $value }} Alloy nodes of cluster {{ $labels.cluster_name }} do not see all the others"
+            description: >-
+              Clustered Alloys divide their targets among the peers they see. When
+              they disagree on who is there, some targets are scraped twice and
+              others not at all. Usually the nodes cannot reach each other on
+              Alloy's HTTP port; their logs name the peers they fail to join.
+
+        # Only one node of a cluster syncs, so this adds the nodes up. No answer
+        # the ruler gave for 15 minutes (404 means it has no rules yet) covers a
+        # sync that never started, which has no failed events to count.
+        - alert: AlloyRuleSyncFailing
+          expr: |
+            (
+              group by (cluster_name, component_path) (
+                mimir_rules_config_updates_total{job="integrations/self"}
+                or
+                loki_rules_config_updates_total{job="integrations/self"}
+              )
+              unless on (cluster_name, component_path)
+              sum by (cluster_name, component_path) (
+                rate(mimir_rules_mimir_client_request_duration_seconds_count{job="integrations/self", status_code=~"2..|404"}[15m])
+                or
+                rate(loki_rules_loki_client_request_duration_seconds_count{job="integrations/self", status_code=~"2..|404"}[15m])
+              ) > 0
+            )
+            or
+            sum by (cluster_name, component_path) (
+              rate(mimir_rules_events_failed_total{job="integrations/self"}[15m])
+              or
+              rate(loki_rules_events_failed_total{job="integrations/self"}[15m])
+            ) > 0
+          for: 30m
+          labels:
+            severity: warning
+            component: alloy
+          annotations:
+            summary: "{{ $labels.component_path }} in cluster {{ $labels.cluster_name }} does not sync its alert rules"
+            description: >-
+              For 30 minutes, changes to the PrometheusRules it watches have not
+              reached the ruler, or not all of them. The rules already there keep
+              running. Either the ruler does not answer, or it refuses a rule; one
+              that does not parse holds back the others beside it. The Alloy log
+              has the ruler's reply.
+
+    - name: self-monitor-alerts.metrics-and-logs
+      rules:
+        # Per queue, so a lag names the remote_write, and with it the tenant. A
+        # queue that has never sent anything has 0 as its last sent timestamp.
+        - alert: AlloyRemoteWriteLagHigh
+          expr: |
+            max by (cluster_name, instance, component_path, component_id) (
+              prometheus_remote_storage_queue_highest_timestamp_seconds{job="integrations/self"}
+              - prometheus_remote_storage_queue_highest_sent_timestamp_seconds{job="integrations/self"}
+            ) > 120
+          for: 15m
+          labels:
+            severity: warning
+            component: alloy
+          annotations:
+            summary: "{{ $labels.component_id }} ({{ $labels.component_path }}) on {{ $labels.instance }} {{ if gt $value 1e8 }}has never sent anything{{ else }}is {{ $value | humanizeDuration }} behind{{ end }}"
+            description: >-
+              The metrics of this remote_write arrive late, so dashboards show gaps
+              and alerts on them fire late or not at all. Mimir is slow or does not
+              answer, or the queue is too small for what it has to send. What is
+              still waiting when it leaves the WAL is lost.
+
+        # Failed means refused for good, not retried.
+        - alert: AlloyRemoteWriteSamplesFailing
+          expr: |
+            sum by (cluster_name, instance, component_path, component_id) (
+              rate(prometheus_remote_storage_samples_failed_total{job="integrations/self"}[10m])
+            ) > 0
+          for: 15m
+          labels:
+            severity: warning
+            component: alloy
+          annotations:
+            summary: "{{ $labels.component_id }} ({{ $labels.component_path }}) on {{ $labels.instance }} loses samples"
+            description: >-
+              Mimir refuses them, so they are lost. The Alloy log has its reason:
+              the tenant is at its series limit, samples are too old or out of
+              order, or a request is too large.
+
+        - alert: AlloyRemoteWriteEgressLatencyHigh
+          expr: |
+            histogram_quantile(0.99, sum by (le, cluster_name, instance) (
+              rate(prometheus_remote_storage_sent_batch_duration_seconds_bucket{job="integrations/self"}[5m])
+            )) > 2
+          for: 15m
+          labels:
+            severity: warning
+            component: alloy
+          annotations:
+            summary: "Alloy on {{ $labels.instance }} needs {{ $value | humanizeDuration }} to send a batch of metrics"
+            description: >-
+              That is the 99th percentile, for 15 minutes. Mimir or the network to
+              it is slow. If it goes on, the queues fall behind and
+              AlloyRemoteWriteLagHigh follows.
+
+        - alert: AlloyLokiEntriesDropped
+          expr: |
+            sum by (cluster_name, instance, tenant, reason) (
+              rate(loki_write_dropped_entries_total{job="integrations/self"}[10m])
+            ) > 0
+          for: 15m
+          labels:
+            severity: warning
+            component: alloy
+          annotations:
+            summary: "Alloy on {{ $labels.instance }} loses log entries{{ with $labels.tenant }} of tenant {{ . }}{{ end }} ({{ $labels.reason }})"
+            description: >-
+              They never reach Loki. ingester_error means that Loki refused them,
+              often for a line longer than its limit, or did not answer until the
+              retries ran out; rate_limited and stream_limited are limits of the
+              tenant. The Alloy log has Loki's reply.
+
+        - alert: AlloyLokiWriteLatencyHigh
+          expr: |
+            histogram_quantile(0.99, sum by (le, cluster_name, instance) (
+              rate(loki_write_request_duration_seconds_bucket{job="integrations/self"}[5m])
+            )) > 2
+          for: 15m
+          labels:
+            severity: warning
+            component: alloy
+          annotations:
+            summary: "Alloy on {{ $labels.instance }} needs {{ $value | humanizeDuration }} to send a batch of logs"
+            description: >-
+              That is the 99th percentile, for 15 minutes. Loki or the network to it
+              is slow. If it goes on, batches run out of retries and
+              AlloyLokiEntriesDropped follows.
+
+    - name: self-monitor-alerts.otlp
+      rules:
+        # k8s_otel finds a sender's tenant by its pod, and the pod by the address
+        # it connects from. status="error" counts what came from no known pod.
+        - alert: AlloyOTLPSendersUnknown
+          expr: |
+            sum by (cluster_name, otelcol_signal) (rate(otelcol_k8s_pod_association_total{job="integrations/self", status="error"}[10m]))
+              / sum by (cluster_name, otelcol_signal) (rate(otelcol_k8s_pod_association_total{job="integrations/self"}[10m]))
+              > 0.1
+          for: 30m
+          labels:
+            severity: warning
+            component: alloy
+          annotations:
+            summary: "Alloy cannot tell who sends {{ $value | humanizePercentage }} of the OTLP {{ $labels.otelcol_signal }} in cluster {{ $labels.cluster_name }}"
+            description: >-
+              It looks for the sender's pod to learn its namespace, and with that
+              its tenant. Without one, k8s_otel has nowhere to send the data and
+              drops it. When Alloy runs on every node, each knows only its own
+              node's pods, so the Service in front of it needs
+              internalTrafficPolicy: Local. Senders outside the cluster or on the
+              host network have no pod to find.
+
+        # Both ways an exporter loses data: refused by the backend, or no room
+        # left in the exporter's own queue.
+        - alert: AlloyOTLPExportFailing
+          expr: |
+            label_replace(
+              sum by (cluster_name, instance) (rate(otelcol_exporter_send_failed_spans_total{job="integrations/self"}[10m])) > 0
+              or
+              sum by (cluster_name, instance) (rate(otelcol_exporter_enqueue_failed_spans_total{job="integrations/self"}[10m])) > 0,
+              "signal", "traces", "", ""
+            )
+            or
+            label_replace(
+              sum by (cluster_name, instance) (rate(otelcol_exporter_send_failed_metric_points_total{job="integrations/self"}[10m])) > 0
+              or
+              sum by (cluster_name, instance) (rate(otelcol_exporter_enqueue_failed_metric_points_total{job="integrations/self"}[10m])) > 0,
+              "signal", "metrics", "", ""
+            )
+            or
+            label_replace(
+              sum by (cluster_name, instance) (rate(otelcol_exporter_send_failed_log_records_total{job="integrations/self"}[10m])) > 0
+              or
+              sum by (cluster_name, instance) (rate(otelcol_exporter_enqueue_failed_log_records_total{job="integrations/self"}[10m])) > 0,
+              "signal", "logs", "", ""
+            )
+          for: 15m
+          labels:
+            severity: warning
+            component: alloy
+          annotations:
+            summary: "Alloy on {{ $labels.instance }} loses OTLP {{ $labels.signal }} on the way out"
+            description: >-
+              The backend refuses them, has not answered until the retries ran out,
+              or is so slow that the exporter's queue is full. Either way they are
+              lost. The Alloy log has the exporter and the backend's reply.
+
+        - alert: AlloyOTLPDataRefused
+          expr: |
+            label_replace(sum by (cluster_name, instance) (rate(otelcol_receiver_refused_spans_total{job="integrations/self"}[10m])) > 0, "signal", "traces", "", "")
+            or
+            label_replace(sum by (cluster_name, instance) (rate(otelcol_receiver_refused_metric_points_total{job="integrations/self"}[10m])) > 0, "signal", "metrics", "", "")
+            or
+            label_replace(sum by (cluster_name, instance) (rate(otelcol_receiver_refused_log_records_total{job="integrations/self"}[10m])) > 0, "signal", "logs", "", "")
+          for: 15m
+          labels:
+            severity: warning
+            component: alloy
+          annotations:
+            summary: "Alloy on {{ $labels.instance }} refuses OTLP {{ $labels.signal }}"
+            description: >-
+              It cannot take in what applications send, nearly always because its
+              memory limiter is at its limit. Applications retry for a while, then
+              drop the data.
+
+    - name: self-monitor-alerts.resources
+      rules:
+        - alert: AlloyComponentEvaluationSlow
+          expr: |
+            histogram_quantile(0.99, sum by (le, cluster_name, instance) (
+              rate(alloy_component_evaluation_seconds_bucket{job="integrations/self"}[5m])
+            )) > 5
+          for: 15m
+          labels:
+            severity: warning
+            component: alloy
+          annotations:
+            summary: "Alloy on {{ $labels.instance }} needs {{ $value | humanizeDuration }} to evaluate a component"
+            description: >-
+              That is the 99th percentile, for 15 minutes. New targets and changed
+              settings reach the components late, so scrapes go to pods that are
+              gone and miss new ones. Usually a host that is short of CPU.
+
+        # What the Go runtime itself holds against its limit, not the resident
+        # memory: that includes the program and mapped files, which the kernel
+        # can drop. Without a limit the metric is 2^63, so this never fires.
+        - alert: AlloyMemoryHigh
+          expr: |
+            (
+              go_memstats_sys_bytes{job="integrations/self"}
+              - go_memstats_heap_released_bytes{job="integrations/self"}
+            )
+              / go_gc_gomemlimit_bytes{job="integrations/self"}
+              > 0.95
+          for: 15m
+          labels:
+            severity: warning
+            component: alloy
+          annotations:
+            summary: "Alloy on {{ $labels.instance }} is at {{ $value | humanizePercentage }} of its memory limit"
+            description: >-
+              That is GOMEMLIMIT, which Alloy sets to 90% of its container's limit.
+              This close to it, Alloy spends more and more CPU on freeing memory,
+              and past it the kernel kills it. Raise the container's limit, or
+              collect less: fewer targets, fewer series, fewer tenants per node.
+
+        - alert: AlloyFileDescriptorsHigh
+          expr: process_open_fds{job="integrations/self"} / process_max_fds{job="integrations/self"} > 0.9
+          for: 15m
+          labels:
+            severity: warning
+            component: alloy
+          annotations:
+            summary: "Alloy on {{ $labels.instance }} uses {{ $value | humanizePercentage }} of its file descriptors"
+            description: >-
+              At the limit it can open no more log files or connections, which
+              looks like targets that are down and logs that stop. Raise the limit
+              (LimitNOFILE, or the container runtime's), or tail fewer files.

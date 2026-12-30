@@ -1,0 +1,359 @@
+# host-metrics -- alerting rules for hosts, on the node_exporter metrics that
+# host_metrics.unix (alloy/modules/host_metrics.alloy) ships: a host that went
+# silent, its clock, memory, CPU, disks and network. Kubernetes nodes and plain
+# VMs alike.
+#
+# A Prometheus Operator PrometheusRule. Applied to a tenant's namespace, it is
+# synced into that tenant's Mimir ruler by alloy/modules/k8s_alerts.alloy (it
+# has no grafana.com/rules-type label, so it goes to Mimir only). Without
+# Kubernetes, load the same groups with mimirtool, as the README shows. Loading
+# rules only evaluates them: the tenant's Alertmanager still needs a route that
+# delivers them somewhere. Every rule carries component: host for that.
+#
+# Shared tenants. The ruler evaluates a rule over the whole tenant, so one copy
+# covers every host that writes to it, in every cluster. Load it once per
+# tenant, or let each cluster sync its own copy with k8s_alert.metrics_scoped.
+# Synced by several clusters with k8s_alert.metrics, every alert fires once per
+# copy.
+#
+# Labels. Rules select by metric name, not by job, and keep every label of the
+# series, so an alert routes like everything else from that host. Only
+# HostMetricsMissing has no series left to take labels from: it carries
+# cluster_name and instance. The summary names the host and the value; the
+# description is the same for every alert of a rule, so a notification about
+# ten hosts needs it once.
+#
+# Kubernetes. KubeNodeNotReady (kubernetes.yaml) says a node is down;
+# HostMetricsMissing fires beside it when the node takes its Alloy with it.
+#
+# Filesystems. host_metrics.unix reports each device at one mount point and
+# leaves out pseudo filesystems and container mounts. /boot is not watched: on
+# image-based systems such as Fedora CoreOS it is a small partition that is 80
+# to 90% full by design. Neither is /sysroot, which those mount read-only.
+#
+# Severity: critical means clients are failing, or will on the next fault;
+# warning means degraded, act within hours.
+#
+# Checked with promtool check rules, and promtool test rules with a firing case
+# for every rule plus the non-firing ones that matter. The tests are in
+# tests/host-metrics.test.yaml; rules/test.sh runs both. Every expression was
+# also evaluated in Mimir over a week of live data from Kubernetes nodes and
+# VMs, which is where the thresholds that differ from the upstream node mixin's
+# come from.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: host-metrics
+spec:
+  groups:
+    - name: host-metrics.availability
+      rules:
+        # A host is known in two ways: it sent metrics in the last 7 days, or
+        # the Kubernetes API lists it. The second also finds a node that has
+        # been silent for longer, or has never reported. It only counts in
+        # clusters whose instance label is the node name, as the module sets
+        # it. The 1h subquery step keeps the 7-day look-back cheap.
+        - alert: HostMetricsMissing
+          expr: |
+            (
+              group by (cluster_name, instance) (last_over_time(node_boot_time_seconds[7d:1h]))
+              or
+              group by (cluster_name, instance) (
+                label_replace(kube_node_info, "instance", "$1", "node", "(.+)")
+                and on (cluster_name)
+                (
+                  node_boot_time_seconds
+                  and on (cluster_name, instance)
+                  label_replace(kube_node_info, "instance", "$1", "node", "(.+)")
+                )
+              )
+            )
+            unless on (cluster_name, instance)
+            node_boot_time_seconds
+          for: 10m
+          labels:
+            severity: warning
+            component: host
+          annotations:
+            summary: "No host metrics from {{ $labels.instance }}"
+            description: >-
+              Nothing from the host's node exporter for 15 minutes, although it
+              reported within the last 7 days or is a node of a cluster that does.
+              The host is down or cut off, the Alloy on it is, or its writes are
+              rejected: check the host first, then Alloy's log. A host removed on
+              purpose keeps this firing for up to 7 days; silence it.
+
+        # The kernel gives up on its clock's accuracy (16 seconds of possible
+        # error) about 9 hours after the last correction, and starts there at
+        # boot. The sync flag alone is not enough: some time daemons leave it
+        # unset while they do correct the clock.
+        - alert: HostClockNotSynchronised
+          expr: |
+            min_over_time(node_timex_sync_status[5m]) == 0
+            and node_timex_maxerror_seconds >= 16
+          for: 10m
+          labels:
+            severity: warning
+            component: host
+          annotations:
+            summary: "The clock of {{ $labels.instance }} is not synchronised"
+            description: >-
+              No time source has corrected the clock for hours, or since boot, so
+              it drifts. That breaks certificates and tokens, the leases etcd and
+              Ceph depend on, and the order of logs, and Mimir rejects samples
+              that are too far off. Check chronyd or systemd-timesyncd and whether
+              it reaches its NTP servers.
+
+    - name: host-metrics.memory-cpu
+      rules:
+        - alert: HostMemoryLow
+          expr: node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes < 0.1
+          for: 15m
+          labels:
+            severity: warning
+            component: host
+          annotations:
+            summary: "{{ $labels.instance }} has {{ $value | humanizePercentage }} of its memory left"
+            description: >-
+              Less than 10% of memory has been available for 15 minutes, page
+              cache that could be freed included. The next larger allocation makes
+              the host stall or the kernel kill something. Find what grew, or give
+              the host more memory.
+
+        # Pressure stall information: the share of time in which every task was
+        # waiting for memory at once. Memory gauges read fine until a host is
+        # past the point of recovery, because they count page cache as free;
+        # this is what tells a full host from a suffering one. The metrics are
+        # absent when the kernel has PSI turned off.
+        - alert: HostMemoryStalled
+          expr: rate(node_pressure_memory_stalled_seconds_total[5m]) > 0.05
+          for: 10m
+          labels:
+            severity: warning
+            component: host
+          annotations:
+            summary: "{{ $labels.instance }} is stalled on memory {{ $value | humanizePercentage }} of the time"
+            description: >-
+              The kernel spends that share of the time reclaiming memory while
+              everything on the host waits. Without swap it can only drop page
+              cache and read it back, and that gets worse until the host stops
+              answering. Free memory or give the host more before it does.
+        - alert: HostMemoryStalled
+          expr: rate(node_pressure_memory_stalled_seconds_total[5m]) > 0.2
+          for: 5m
+          labels:
+            severity: critical
+            component: host
+          annotations:
+            summary: "{{ $labels.instance }} is stalled on memory {{ $value | humanizePercentage }} of the time"
+            description: >-
+              The kernel spends that share of the time reclaiming memory while
+              everything on the host waits. Without swap it can only drop page
+              cache and read it back, and that gets worse until the host stops
+              answering. Free memory or give the host more before it does.
+
+        # Counts every OOM kill, including that of a container or service over
+        # its own limit. Not for Kubernetes nodes: there KubeContainerOOMKilled
+        # reports it, and names the container.
+        - alert: HostOOMKill
+          expr: |
+            increase(node_vmstat_oom_kill[1h]) > 0
+            unless on (cluster_name, instance)
+            label_replace(kube_node_info, "instance", "$1", "node", "(.+)")
+          labels:
+            severity: warning
+            component: host
+          annotations:
+            summary: "The kernel killed a process on {{ $labels.instance }} for its memory"
+            description: >-
+              The OOM killer ended a process within the last hour: the host ran out
+              of memory, or a service or container on it went over its own limit.
+              The kernel log names the process (journalctl -k --grep oom). A
+              database picked this way restarts and drops its connections.
+
+        # PSI again: the share of time in which some task was ready to run and
+        # had no CPU. Unlike usage, it says whether anything suffers.
+        - alert: HostCPUPressure
+          expr: rate(node_pressure_cpu_waiting_seconds_total[5m]) > 0.25
+          for: 15m
+          labels:
+            severity: warning
+            component: host
+          annotations:
+            summary: "Tasks on {{ $labels.instance }} wait for a CPU {{ $value | humanizePercentage }} of the time"
+            description: >-
+              For 15 minutes, tasks that were ready to run had to wait for a CPU
+              over a quarter of the time. Everything on the host slows down; on a
+              control-plane node it shows as etcd and API latency first. Containers
+              held back by their own CPU limits count too.
+
+        # For kernels without PSI, where the rule above has no data.
+        - alert: HostCPUBusy
+          expr: |
+            sum without (mode) (avg without (cpu) (rate(node_cpu_seconds_total{mode!~"idle|iowait"}[5m]))) > 0.9
+            unless on (cluster_name, instance)
+            node_pressure_cpu_waiting_seconds_total
+          for: 15m
+          labels:
+            severity: warning
+            component: host
+          annotations:
+            summary: "{{ $labels.instance }} uses {{ $value | humanizePercentage }} of its CPU"
+            description: >-
+              Over 90% of all CPU time has been in use for 15 minutes, so there is
+              little left for a peak.
+
+    - name: host-metrics.disk
+      rules:
+        # 15% is where the kubelet starts to evict pods for its image
+        # filesystem, and where its image clean-up should already have made
+        # room, so a node that stays above it cannot help itself.
+        - alert: HostFilesystemAlmostFull
+          expr: |
+            node_filesystem_avail_bytes{fstype!~"tmpfs|ramfs|overlay|squashfs|iso9660|fuse.*", mountpoint!~"/boot.*|/sysroot.*"}
+              / node_filesystem_size_bytes
+              < 0.15
+          for: 30m
+          labels:
+            severity: warning
+            component: host
+          annotations:
+            summary: "{{ $labels.mountpoint }} on {{ $labels.instance }} has {{ $value | humanizePercentage }} free"
+            description: >-
+              The filesystem has had less than 15% free for 30 minutes. Once it is
+              full, everything that writes to it fails, logs and databases first. A
+              Kubernetes node evicts its pods before that, from 15% down.
+        - alert: HostFilesystemAlmostFull
+          expr: |
+            node_filesystem_avail_bytes{fstype!~"tmpfs|ramfs|overlay|squashfs|iso9660|fuse.*", mountpoint!~"/boot.*|/sysroot.*"}
+              / node_filesystem_size_bytes
+              < 0.05
+          for: 10m
+          labels:
+            severity: critical
+            component: host
+          annotations:
+            summary: "{{ $labels.mountpoint }} on {{ $labels.instance }} has {{ $value | humanizePercentage }} free"
+            description: >-
+              The filesystem has had less than 5% free for 10 minutes. Once it is
+              full, everything that writes to it fails, logs and databases first.
+
+        # Only below 20% free: above that, a node still pulls images and cleans
+        # them up again, which looks like a disk filling up for an hour or two.
+        - alert: HostFilesystemFillingUp
+          expr: |
+            node_filesystem_avail_bytes{fstype!~"tmpfs|ramfs|overlay|squashfs|iso9660|fuse.*", mountpoint!~"/boot.*|/sysroot.*"}
+              / node_filesystem_size_bytes
+              < 0.2
+            and
+            predict_linear(node_filesystem_avail_bytes[6h], 24 * 3600) < 0
+          for: 1h
+          labels:
+            severity: warning
+            component: host
+          annotations:
+            summary: "{{ $labels.mountpoint }} on {{ $labels.instance }} is filling up, {{ $value | humanizePercentage }} free"
+            description: >-
+              At the rate of the last 6 hours the filesystem is full within a day.
+              Find what is writing to it (du -xh --max-depth=2, or a log that
+              grows) before it gets there.
+
+        - alert: HostFilesystemInodesLow
+          expr: |
+            node_filesystem_files_free{fstype!~"tmpfs|ramfs|overlay|squashfs|iso9660|fuse.*", mountpoint!~"/boot.*|/sysroot.*"}
+              / node_filesystem_files
+              < 0.05
+          for: 30m
+          labels:
+            severity: warning
+            component: host
+          annotations:
+            summary: "{{ $labels.mountpoint }} on {{ $labels.instance }} has {{ $value | humanizePercentage }} of its inodes left"
+            description: >-
+              Without a free inode no new file can be created, however much space
+              is left: writes fail with "no space left on device". Usually millions
+              of small files, from a mail queue, a session or build cache, or old
+              container layers.
+
+        - alert: HostFilesystemReadOnly
+          expr: |
+            node_filesystem_readonly{fstype!~"tmpfs|ramfs|overlay|squashfs|iso9660|fuse.*", mountpoint!~"/boot.*|/sysroot.*"} == 1
+          for: 5m
+          labels:
+            severity: critical
+            component: host
+          annotations:
+            summary: "{{ $labels.mountpoint }} on {{ $labels.instance }} is read-only"
+            description: >-
+              The kernel turns a filesystem read-only when it finds it damaged or
+              its disk stops taking writes, so everything that writes to it is
+              failing. Look for I/O errors in the kernel log before remounting or
+              rebooting. If it is read-only on purpose, silence this.
+
+        # Such a filesystem has no size or free space any more, so the rules
+        # above cannot see it.
+        - alert: HostFilesystemUnreadable
+          expr: |
+            node_filesystem_device_error{fstype!~"tmpfs|ramfs|overlay|squashfs|iso9660|fuse.*", mountpoint!~"/boot.*|/sysroot.*"} == 1
+          for: 10m
+          labels:
+            severity: critical
+            component: host
+          annotations:
+            summary: "{{ $labels.mountpoint }} on {{ $labels.instance }} cannot be read"
+            description: >-
+              The host has failed to read the filesystem's size and free space for
+              10 minutes: its disk is failing or gone, the filesystem shut itself
+              down after an error, or it is a network mount whose server does not
+              answer. The kernel log says which.
+
+        # PSI for disks: the share of time in which every task was waiting for
+        # one. Short bursts are normal, so this takes half an hour.
+        - alert: HostDiskStalled
+          expr: rate(node_pressure_io_stalled_seconds_total[5m]) > 0.3
+          for: 30m
+          labels:
+            severity: warning
+            component: host
+          annotations:
+            summary: "{{ $labels.instance }} is stalled on its disks {{ $value | humanizePercentage }} of the time"
+            description: >-
+              For 30 minutes, everything on the host has waited for a disk over 30%
+              of the time. The disk is overloaded or failing, or memory is so short
+              that the kernel keeps reading back what it dropped (see
+              HostMemoryStalled). On a control-plane node this makes etcd lose its
+              leader.
+
+    - name: host-metrics.network
+      rules:
+        # On Kubernetes this needs host_metrics.unix to read the node's network
+        # rather than its pod's.
+        - alert: HostNetworkErrors
+          expr: |
+            rate(node_network_receive_errs_total[5m]) / (rate(node_network_receive_packets_total[5m]) > 1) > 0.01
+            or
+            rate(node_network_transmit_errs_total[5m]) / (rate(node_network_transmit_packets_total[5m]) > 1) > 0.01
+          for: 1h
+          labels:
+            severity: warning
+            component: host
+          annotations:
+            summary: "{{ $value | humanizePercentage }} of the packets on {{ $labels.device }} of {{ $labels.instance }} are errors"
+            description: >-
+              Over 1% of the packets this interface receives or sends have been
+              errors for an hour. Connections slow down as they retransmit. Usually
+              a cable, a switch port, a driver, or an MTU that does not fit.
+
+        - alert: HostConntrackAlmostFull
+          expr: node_nf_conntrack_entries / node_nf_conntrack_entries_limit > 0.8
+          for: 10m
+          labels:
+            severity: warning
+            component: host
+          annotations:
+            summary: "{{ $labels.instance }} uses {{ $value | humanizePercentage }} of its connection tracking table"
+            description: >-
+              Once the table is full, the kernel drops every new connection while
+              open ones keep working, which looks like random timeouts. Raise
+              net.netfilter.nf_conntrack_max, or find what opens so many
+              connections.
