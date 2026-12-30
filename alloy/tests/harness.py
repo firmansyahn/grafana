@@ -59,7 +59,8 @@ def free_address():
 class Alloy:
     """An Alloy that runs `config` for as long as the with block does.
 
-    `modules` maps each module name the config uses to the module's text.
+    `modules` maps each module name the config uses to the module's text. `url`
+    is where Alloy serves its own HTTP API.
     """
 
     def __init__(self, config, modules, env=None):
@@ -78,7 +79,7 @@ class Alloy:
         (tmp / "config.alloy").write_text(config, encoding="utf-8", newline="\n")
 
         address = free_address()
-        self._ready_url = f"http://{address}/-/ready"
+        self.url = f"http://{address}"
         self._log_path = tmp / "alloy.log"
         self._log = open(self._log_path, "wb")
         self._process = subprocess.Popen(
@@ -115,7 +116,7 @@ class Alloy:
         if self._process.poll() is not None:
             raise AssertionError(f"Alloy did not start:\n{self.log()}")
         try:
-            with urllib.request.urlopen(self._ready_url, timeout=1):
+            with urllib.request.urlopen(f"{self.url}/-/ready", timeout=1):
                 return True
         except OSError:
             return False

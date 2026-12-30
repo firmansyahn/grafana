@@ -44,7 +44,7 @@ The modules are written for Alloy v1.19.2 and later, and checked against v1.19.2
 |---|---|---|---|
 | `host_metrics` | `unix` | Host metrics through the embedded node_exporter | Built-in remote_write or `forward_to` |
 | | `kubelet` | The local kubelet's `/metrics`, `/metrics/cadvisor`, `/metrics/probes` and `/metrics/resource` | Built-in remote_write or `forward_to` |
-| | `control_plane` | The local kube-controller-manager, kube-scheduler and etcd | Built-in remote_write or `forward_to` |
+| | `control_plane` | The local kube-controller-manager, kube-scheduler and etcd, and when the API server's and etcd's certificates expire | Built-in remote_write or `forward_to` |
 | | `containers` | CPU, memory, block I/O and pids of every Docker or Podman container, from cgroups through cAdvisor | Built-in remote_write or `forward_to` |
 | `host_logs` | `journal`, `files`, `syslog` | The systemd journal, text files under `/var/log`, and syslog received over the network | Built-in loki.write or `forward_to` |
 | `container_metrics` | `apps` | Metrics that apps inside Docker or Podman containers expose, from containers that opt in with labels | Built-in remote_write |
@@ -85,16 +85,20 @@ The modules are written for Alloy v1.19.2 and later, and checked against v1.19.2
 - **Node-local collection.** `host_metrics`, `host_logs`, `k8s_pod_logs_file`, `k8s_pod_logs_api`, `k8s_podlogs`, `postgres_metrics` and `mongodb_metrics` collect only from the node they run on. Run them as a DaemonSet on Kubernetes, or as one container per host under Docker or Podman. Each module's header lists the mounts and flags it needs. The node name comes from `node_name`, else `K8S_NODE_NAME`, which the Grafana Alloy Helm chart sets. Outside Kubernetes, the host and database modules fall back to the hostname.
 - **Clustering.** Node-local declares turn clustering off, so every Alloy keeps its own node's data. Cluster-wide work, such as `k8s_metrics` scrapes and `k8s_events` watches, is split across clustered Alloy peers.
 - **Shared labels.** `node` is the same on a host's metrics and its logs, so the two join. `cluster_name`, `region` and `zone` come from arguments. `k8s_pod_logs`, `k8s_pod_logs_file`, `k8s_pod_logs_api` and `k8s_podlogs` take `cluster_name` from `K8S_CLUSTER_NAME` when it is not passed.
+- **Unused series.** `host_metrics.kubelet` and `self_monitor` leave out series that dashboards and alerts don't read, which is more than half of what a kubelet and Alloy expose. The module headers say which. `drop_unused = false` and `metrics_drop_unused = false` ship everything.
 - **Structured metadata.** `host_logs`, `k8s_pod_logs_file`, `k8s_podlogs` and `k8s_events` keep high-cardinality fields (pid, pod, object name) as Loki structured metadata instead of labels. That needs Loki with `allow_structured_metadata: true` (TSDB index, schema v13).
 
 ## Alerting rules
 
 | File | Covers |
 |---|---|
+| [`rules/host-metrics.yaml`](rules/host-metrics.yaml) | Hosts, as `host_metrics.unix` collects them: silent hosts, clock, memory, CPU, disks and network |
+| [`rules/kubernetes.yaml`](rules/kubernetes.yaml) | Kubernetes nodes, pods, workloads, jobs and volumes, and the control plane's certificates and etcd. Built on kube-state-metrics, `host_metrics.kubelet` and `host_metrics.control_plane` |
+| [`rules/self-monitor-alerts.yaml`](rules/self-monitor-alerts.yaml) | Alloy itself, as `self_monitor` collects it: an Alloy that stopped, a config it cannot load, and metrics, logs or OTLP data it loses |
 | [`rules/postgres-metrics.yaml`](rules/postgres-metrics.yaml) | Patroni, etcd, HAProxy, PgBouncer and PostgreSQL, as `postgres_metrics` collects them |
 | [`rules/mongodb-metrics.yaml`](rules/mongodb-metrics.yaml) | MongoDB processes, replica sets and sharding, as `mongodb_metrics` collects them |
 
-Both are Prometheus Operator `PrometheusRule`s. In a namespace that `k8s_alerts.metrics` watches, they are synced into that tenant's Mimir ruler. Without Kubernetes, load the groups with mimirtool:
+All are Prometheus Operator `PrometheusRule`s. In a namespace that `k8s_alerts.metrics` watches, they are synced into that tenant's Mimir ruler. Without Kubernetes, load the groups with mimirtool:
 
 ```sh
 yq '{"namespace": .metadata.name, "groups": .spec.groups}' \
@@ -103,6 +107,8 @@ mimirtool rules load postgres-metrics.rules.yaml --address=<mimir> --id=<tenant>
 ```
 
 Add `--user` and `--key` when Mimir sits behind basic auth. The rules have to land in the tenant the metrics are written to, and the tenant's Alertmanager needs a route that delivers them. The rules select by metric name, not by job, so they also cover the same software scraped some other way. The header of each file explains its labels and thresholds.
+
+`host-metrics`, `kubernetes` and `self-monitor-alerts` cover every cluster and host that writes to the tenant, so load them once per tenant, or in each cluster with `k8s_alerts.metrics_scoped`. Their alerts carry a `component` label (`host`, `kubernetes` or `alloy`) to route on. `self-monitor-alerts`, and the certificate and etcd rules in `kubernetes`, do select by job: the one the module sets.
 
 ## Dashboards
 

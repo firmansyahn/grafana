@@ -1,0 +1,467 @@
+# Unit tests for host-metrics.yaml. Run them with rules/test.sh: promtool reads
+# plain rule files, not PrometheusRules, so the script writes the groups out as
+# host-metrics.rules.yaml beside a copy of this file.
+#
+# Every rule has a firing case. The cases a rule must NOT fire on are commented
+# where they appear.
+rule_files:
+  - host-metrics.rules.yaml
+evaluation_interval: 1m
+tests:
+  - name: a host that went silent, and a node that never reported
+    interval: 1m
+    input_series:
+      - series: node_boot_time_seconds{cluster_name="c1", instance="n1", job="integrations/unix"}
+        values: 1x200
+      - series: node_boot_time_seconds{cluster_name="c1", instance="n2", job="integrations/unix"}
+        values: 1x70
+      - series: node_boot_time_seconds{instance="vm1", job="integrations/unix"}
+        values: 1x70
+      - series: kube_node_info{cluster_name="c1", node="n1", instance="ksm:8080"}
+        values: 1x200
+      - series: kube_node_info{cluster_name="c1", node="n2", instance="ksm:8080"}
+        values: 1x200
+      - series: kube_node_info{cluster_name="c1", node="n3", instance="ksm:8080"}
+        values: 1x200
+      # c2 names its hosts differently, so its nodes cannot be told missing.
+      - series: node_boot_time_seconds{cluster_name="c2", instance="m1:9100", job="node-exporter"}
+        values: 1x200
+      - series: kube_node_info{cluster_name="c2", node="m1", instance="ksm:8080"}
+        values: 1x200
+      # c3 sends no host metrics at all, so it is not expected to.
+      - series: kube_node_info{cluster_name="c3", node="x1", instance="ksm:8080"}
+        values: 1x200
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: HostMetricsMissing
+        exp_alerts: []
+      # n2 and vm1 stopped only 12 minutes ago.
+      - eval_time: 82m
+        alertname: HostMetricsMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: host
+              cluster_name: c1
+              instance: n3
+            exp_annotations:
+              description: 'Nothing from the host''s node exporter for 15 minutes, although it reported within the last 7 days or is a node of a cluster that does. The host is down or cut off, the Alloy on it is, or its writes are rejected: check the host first, then Alloy''s log. A host removed on purpose keeps this firing for up to 7 days; silence it.'
+              summary: No host metrics from n3
+      - eval_time: 90m
+        alertname: HostMetricsMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: host
+              cluster_name: c1
+              instance: n2
+            exp_annotations:
+              description: 'Nothing from the host''s node exporter for 15 minutes, although it reported within the last 7 days or is a node of a cluster that does. The host is down or cut off, the Alloy on it is, or its writes are rejected: check the host first, then Alloy''s log. A host removed on purpose keeps this firing for up to 7 days; silence it.'
+              summary: No host metrics from n2
+          - exp_labels:
+              severity: warning
+              component: host
+              cluster_name: c1
+              instance: n3
+            exp_annotations:
+              description: 'Nothing from the host''s node exporter for 15 minutes, although it reported within the last 7 days or is a node of a cluster that does. The host is down or cut off, the Alloy on it is, or its writes are rejected: check the host first, then Alloy''s log. A host removed on purpose keeps this firing for up to 7 days; silence it.'
+              summary: No host metrics from n3
+          - exp_labels:
+              severity: warning
+              component: host
+              instance: vm1
+            exp_annotations:
+              description: 'Nothing from the host''s node exporter for 15 minutes, although it reported within the last 7 days or is a node of a cluster that does. The host is down or cut off, the Alloy on it is, or its writes are rejected: check the host first, then Alloy''s log. A host removed on purpose keeps this firing for up to 7 days; silence it.'
+              summary: No host metrics from vm1
+  - name: clock
+    interval: 1m
+    input_series:
+      - series: node_timex_sync_status{instance="n1"}
+        values: '0x30'
+      - series: node_timex_maxerror_seconds{instance="n1"}
+        values: 16x30
+      # Corrected by a time daemon that does not set the kernel's flag.
+      - series: node_timex_sync_status{instance="n2"}
+        values: '0x30'
+      - series: node_timex_maxerror_seconds{instance="n2"}
+        values: 0.02x30
+      # Just booted, and in sync after 5 minutes.
+      - series: node_timex_sync_status{instance="n3"}
+        values: 0x4 1x25
+      - series: node_timex_maxerror_seconds{instance="n3"}
+        values: 16x4 0.02x25
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: HostClockNotSynchronised
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: host
+              instance: n1
+            exp_annotations:
+              description: No time source has corrected the clock for hours, or since boot, so it drifts. That breaks certificates and tokens, the leases etcd and Ceph depend on, and the order of logs, and Mimir rejects samples that are too far off. Check chronyd or systemd-timesyncd and whether it reaches its NTP servers.
+              summary: The clock of n1 is not synchronised
+  - name: memory
+    interval: 1m
+    input_series:
+      - series: node_memory_MemAvailable_bytes{instance="n1"}
+        values: 5x30
+      - series: node_memory_MemTotal_bytes{instance="n1"}
+        values: 100x30
+      - series: node_memory_MemAvailable_bytes{instance="n2"}
+        values: 12x30
+      - series: node_memory_MemTotal_bytes{instance="n2"}
+        values: 100x30
+      # Seconds stalled per minute: 6 is 10% of the time, 18 is 30%.
+      - series: node_pressure_memory_stalled_seconds_total{instance="n1"}
+        values: 0+6x30
+      - series: node_pressure_memory_stalled_seconds_total{instance="n2"}
+        values: 0+18x30
+      - series: node_pressure_memory_stalled_seconds_total{instance="n3"}
+        values: 0+1x30
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: HostMemoryLow
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: HostMemoryLow
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: host
+              instance: n1
+            exp_annotations:
+              description: Less than 10% of memory has been available for 15 minutes, page cache that could be freed included. The next larger allocation makes the host stall or the kernel kill something. Find what grew, or give the host more memory.
+              summary: n1 has 5% of its memory left
+      - eval_time: 16m
+        alertname: HostMemoryStalled
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: host
+              instance: n1
+            exp_annotations:
+              description: The kernel spends that share of the time reclaiming memory while everything on the host waits. Without swap it can only drop page cache and read it back, and that gets worse until the host stops answering. Free memory or give the host more before it does.
+              summary: n1 is stalled on memory 10% of the time
+          - exp_labels:
+              severity: warning
+              component: host
+              instance: n2
+            exp_annotations:
+              description: The kernel spends that share of the time reclaiming memory while everything on the host waits. Without swap it can only drop page cache and read it back, and that gets worse until the host stops answering. Free memory or give the host more before it does.
+              summary: n2 is stalled on memory 30% of the time
+          - exp_labels:
+              severity: critical
+              component: host
+              instance: n2
+            exp_annotations:
+              description: The kernel spends that share of the time reclaiming memory while everything on the host waits. Without swap it can only drop page cache and read it back, and that gets worse until the host stops answering. Free memory or give the host more before it does.
+              summary: n2 is stalled on memory 30% of the time
+  - name: an OOM kill on a VM and on a Kubernetes node
+    interval: 1m
+    input_series:
+      - series: node_vmstat_oom_kill{instance="vm1"}
+        values: 5x10 6x120
+      # KubeContainerOOMKilled reports this one.
+      - series: node_vmstat_oom_kill{cluster_name="c1", instance="n1"}
+        values: 5x10 6x120
+      - series: kube_node_info{cluster_name="c1", node="n1", instance="ksm:8080"}
+        values: 1x130
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: HostOOMKill
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: HostOOMKill
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: host
+              instance: vm1
+            exp_annotations:
+              description: 'The OOM killer ended a process within the last hour: the host ran out of memory, or a service or container on it went over its own limit. The kernel log names the process (journalctl -k --grep oom). A database picked this way restarts and drops its connections.'
+              summary: The kernel killed a process on vm1 for its memory
+      # An hour later it is over.
+      - eval_time: 75m
+        alertname: HostOOMKill
+        exp_alerts: []
+  - name: CPU, with and without pressure metrics
+    interval: 1m
+    input_series:
+      # 18 of 60 seconds: 30% of the time.
+      - series: node_pressure_cpu_waiting_seconds_total{instance="n1"}
+        values: 0+18x40
+      - series: node_cpu_seconds_total{instance="n1", cpu="0", mode="idle"}
+        values: 0+3x40
+      - series: node_cpu_seconds_total{instance="n1", cpu="0", mode="user"}
+        values: 0+57x40
+      # Busy to the same degree, and nothing waits: pressure decides.
+      - series: node_pressure_cpu_waiting_seconds_total{instance="n2"}
+        values: 0+3x40
+      - series: node_cpu_seconds_total{instance="n2", cpu="0", mode="idle"}
+        values: 0+3x40
+      - series: node_cpu_seconds_total{instance="n2", cpu="0", mode="user"}
+        values: 0+57x40
+      # A kernel without pressure metrics: 95% busy on two CPUs, in two modes.
+      - series: node_cpu_seconds_total{instance="n3", cpu="0", mode="idle"}
+        values: 0+3x40
+      - series: node_cpu_seconds_total{instance="n3", cpu="0", mode="user"}
+        values: 0+50x40
+      - series: node_cpu_seconds_total{instance="n3", cpu="0", mode="system"}
+        values: 0+7x40
+      - series: node_cpu_seconds_total{instance="n3", cpu="1", mode="idle"}
+        values: 0+3x40
+      - series: node_cpu_seconds_total{instance="n3", cpu="1", mode="user"}
+        values: 0+50x40
+      - series: node_cpu_seconds_total{instance="n3", cpu="1", mode="system"}
+        values: 0+7x40
+      # Waiting for a disk is not work.
+      - series: node_cpu_seconds_total{instance="n4", cpu="0", mode="iowait"}
+        values: 0+57x40
+      - series: node_cpu_seconds_total{instance="n4", cpu="0", mode="user"}
+        values: 0+3x40
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: HostCPUPressure
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: host
+              instance: n1
+            exp_annotations:
+              description: For 15 minutes, tasks that were ready to run had to wait for a CPU over a quarter of the time. Everything on the host slows down; on a control-plane node it shows as etcd and API latency first. Containers held back by their own CPU limits count too.
+              summary: Tasks on n1 wait for a CPU 30% of the time
+      - eval_time: 20m
+        alertname: HostCPUBusy
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: host
+              instance: n3
+            exp_annotations:
+              description: Over 90% of all CPU time has been in use for 15 minutes, so there is little left for a peak.
+              summary: n3 uses 95% of its CPU
+  - name: full, read-only and unreadable filesystems
+    interval: 1m
+    input_series:
+      - series: node_filesystem_avail_bytes{instance="n1", device="/dev/sda4", fstype="xfs", mountpoint="/var"}
+        values: 12x60
+      - series: node_filesystem_size_bytes{instance="n1", device="/dev/sda4", fstype="xfs", mountpoint="/var"}
+        values: 100x60
+      - series: node_filesystem_avail_bytes{instance="n2", device="/dev/sda4", fstype="xfs", mountpoint="/var"}
+        values: 4x60
+      - series: node_filesystem_size_bytes{instance="n2", device="/dev/sda4", fstype="xfs", mountpoint="/var"}
+        values: 100x60
+      # Nearly full by design.
+      - series: node_filesystem_avail_bytes{instance="n1", device="/dev/sda3", fstype="ext4", mountpoint="/boot"}
+        values: 3x60
+      - series: node_filesystem_size_bytes{instance="n1", device="/dev/sda3", fstype="ext4", mountpoint="/boot"}
+        values: 100x60
+      # Memory, not a disk.
+      - series: node_filesystem_avail_bytes{instance="n1", device="tmpfs", fstype="tmpfs", mountpoint="/run"}
+        values: 1x60
+      - series: node_filesystem_size_bytes{instance="n1", device="tmpfs", fstype="tmpfs", mountpoint="/run"}
+        values: 100x60
+      # Cleaned up again within half an hour.
+      - series: node_filesystem_avail_bytes{instance="n3", device="/dev/sda4", fstype="xfs", mountpoint="/var"}
+        values: 12x20 25x40
+      - series: node_filesystem_size_bytes{instance="n3", device="/dev/sda4", fstype="xfs", mountpoint="/var"}
+        values: 100x60
+      - series: node_filesystem_files_free{instance="n1", device="/dev/sda4", fstype="xfs", mountpoint="/var"}
+        values: 2x60
+      - series: node_filesystem_files{instance="n1", device="/dev/sda4", fstype="xfs", mountpoint="/var"}
+        values: 100x60
+      # btrfs has no fixed number of inodes and reports 0.
+      - series: node_filesystem_files_free{instance="n2", device="/dev/sdb", fstype="btrfs", mountpoint="/data"}
+        values: '0x60'
+      - series: node_filesystem_files{instance="n2", device="/dev/sdb", fstype="btrfs", mountpoint="/data"}
+        values: '0x60'
+      - series: node_filesystem_readonly{instance="n1", device="/dev/sda4", fstype="xfs", mountpoint="/var"}
+        values: 0x20 1x40
+      # Read-only by design.
+      - series: node_filesystem_readonly{instance="n1", device="/dev/sda3", fstype="ext4", mountpoint="/boot"}
+        values: 1x60
+      - series: node_filesystem_readonly{instance="n1", device="/dev/sda4", fstype="xfs", mountpoint="/sysroot"}
+        values: 1x60
+      - series: node_filesystem_device_error{instance="n1", device="/dev/sdb", fstype="xfs", mountpoint="/data"}
+        values: 1x60
+      - series: node_filesystem_device_error{instance="n1", device="/dev/sda4", fstype="xfs", mountpoint="/var"}
+        values: '0x60'
+    alert_rule_test:
+      - eval_time: 35m
+        alertname: HostFilesystemAlmostFull
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: host
+              instance: n1
+              device: /dev/sda4
+              fstype: xfs
+              mountpoint: /var
+            exp_annotations:
+              description: The filesystem has had less than 15% free for 30 minutes. Once it is full, everything that writes to it fails, logs and databases first. A Kubernetes node evicts its pods before that, from 15% down.
+              summary: /var on n1 has 12% free
+          - exp_labels:
+              severity: warning
+              component: host
+              instance: n2
+              device: /dev/sda4
+              fstype: xfs
+              mountpoint: /var
+            exp_annotations:
+              description: The filesystem has had less than 15% free for 30 minutes. Once it is full, everything that writes to it fails, logs and databases first. A Kubernetes node evicts its pods before that, from 15% down.
+              summary: /var on n2 has 4% free
+          - exp_labels:
+              severity: critical
+              component: host
+              instance: n2
+              device: /dev/sda4
+              fstype: xfs
+              mountpoint: /var
+            exp_annotations:
+              description: The filesystem has had less than 5% free for 10 minutes. Once it is full, everything that writes to it fails, logs and databases first.
+              summary: /var on n2 has 4% free
+      - eval_time: 35m
+        alertname: HostFilesystemInodesLow
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: host
+              instance: n1
+              device: /dev/sda4
+              fstype: xfs
+              mountpoint: /var
+            exp_annotations:
+              description: 'Without a free inode no new file can be created, however much space is left: writes fail with "no space left on device". Usually millions of small files, from a mail queue, a session or build cache, or old container layers.'
+              summary: /var on n1 has 2% of its inodes left
+      - eval_time: 30m
+        alertname: HostFilesystemReadOnly
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: host
+              instance: n1
+              device: /dev/sda4
+              fstype: xfs
+              mountpoint: /var
+            exp_annotations:
+              description: The kernel turns a filesystem read-only when it finds it damaged or its disk stops taking writes, so everything that writes to it is failing. Look for I/O errors in the kernel log before remounting or rebooting. If it is read-only on purpose, silence this.
+              summary: /var on n1 is read-only
+      - eval_time: 15m
+        alertname: HostFilesystemUnreadable
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: host
+              instance: n1
+              device: /dev/sdb
+              fstype: xfs
+              mountpoint: /data
+            exp_annotations:
+              description: 'The host has failed to read the filesystem''s size and free space for 10 minutes: its disk is failing or gone, the filesystem shut itself down after an error, or it is a network mount whose server does not answer. The kernel log says which.'
+              summary: /data on n1 cannot be read
+  - name: a filesystem that fills up
+    interval: 5m
+    input_series:
+      # From 25% free, down 1.2 points an hour: 18% after 6 hours.
+      - series: node_filesystem_avail_bytes{instance="n1", device="/dev/sda4", fstype="xfs", mountpoint="/var"}
+        values: 25-0.1x120
+      - series: node_filesystem_size_bytes{instance="n1", device="/dev/sda4", fstype="xfs", mountpoint="/var"}
+        values: 100x120
+      # Low, but not moving.
+      - series: node_filesystem_avail_bytes{instance="n2", device="/dev/sda4", fstype="xfs", mountpoint="/var"}
+        values: 18x120
+      - series: node_filesystem_size_bytes{instance="n2", device="/dev/sda4", fstype="xfs", mountpoint="/var"}
+        values: 100x120
+      # Fast, but with plenty left: a node pulling images.
+      - series: node_filesystem_avail_bytes{instance="n3", device="/dev/sda4", fstype="xfs", mountpoint="/var"}
+        values: 60-0.3x120
+      - series: node_filesystem_size_bytes{instance="n3", device="/dev/sda4", fstype="xfs", mountpoint="/var"}
+        values: 100x120
+    alert_rule_test:
+      - eval_time: 4h
+        alertname: HostFilesystemFillingUp
+        exp_alerts: []
+      - eval_time: 6h
+        alertname: HostFilesystemFillingUp
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: host
+              instance: n1
+              device: /dev/sda4
+              fstype: xfs
+              mountpoint: /var
+            exp_annotations:
+              description: At the rate of the last 6 hours the filesystem is full within a day. Find what is writing to it (du -xh --max-depth=2, or a log that grows) before it gets there.
+              summary: /var on n1 is filling up, 17.8% free
+  - name: stalled disks, network errors and connection tracking
+    interval: 1m
+    input_series:
+      # 24 of 60 seconds: 40% of the time.
+      - series: node_pressure_io_stalled_seconds_total{instance="n1"}
+        values: 0+24x90
+      # Over after 20 minutes.
+      - series: node_pressure_io_stalled_seconds_total{instance="n2"}
+        values: 0+24x20 480x70
+      - series: node_network_receive_errs_total{instance="n1", device="eth0"}
+        values: 0+120x90
+      - series: node_network_receive_packets_total{instance="n1", device="eth0"}
+        values: 0+6000x90
+      - series: node_network_transmit_errs_total{instance="n1", device="eth1"}
+        values: 0+180x90
+      - series: node_network_transmit_packets_total{instance="n1", device="eth1"}
+        values: 0+6000x90
+      # A few errors on an interface that hardly sends anything.
+      - series: node_network_receive_errs_total{instance="n2", device="eth0"}
+        values: 0+1x90
+      - series: node_network_receive_packets_total{instance="n2", device="eth0"}
+        values: 0+30x90
+      - series: node_nf_conntrack_entries{instance="n1"}
+        values: 90x90
+      - series: node_nf_conntrack_entries_limit{instance="n1"}
+        values: 100x90
+      - series: node_nf_conntrack_entries{instance="n2"}
+        values: 50x90
+      - series: node_nf_conntrack_entries_limit{instance="n2"}
+        values: 100x90
+    alert_rule_test:
+      - eval_time: 35m
+        alertname: HostDiskStalled
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: host
+              instance: n1
+            exp_annotations:
+              description: For 30 minutes, everything on the host has waited for a disk over 30% of the time. The disk is overloaded or failing, or memory is so short that the kernel keeps reading back what it dropped (see HostMemoryStalled). On a control-plane node this makes etcd lose its leader.
+              summary: n1 is stalled on its disks 40% of the time
+      - eval_time: 65m
+        alertname: HostNetworkErrors
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: host
+              instance: n1
+              device: eth0
+            exp_annotations:
+              description: Over 1% of the packets this interface receives or sends have been errors for an hour. Connections slow down as they retransmit. Usually a cable, a switch port, a driver, or an MTU that does not fit.
+              summary: 2% of the packets on eth0 of n1 are errors
+          - exp_labels:
+              severity: warning
+              component: host
+              instance: n1
+              device: eth1
+            exp_annotations:
+              description: Over 1% of the packets this interface receives or sends have been errors for an hour. Connections slow down as they retransmit. Usually a cable, a switch port, a driver, or an MTU that does not fit.
+              summary: 3% of the packets on eth1 of n1 are errors
+      - eval_time: 12m
+        alertname: HostConntrackAlmostFull
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: host
+              instance: n1
+            exp_annotations:
+              description: Once the table is full, the kernel drops every new connection while open ones keep working, which looks like random timeouts. Raise net.netfilter.nf_conntrack_max, or find what opens so many connections.
+              summary: n1 uses 90% of its connection tracking table
