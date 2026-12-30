@@ -44,7 +44,7 @@ The modules are written for Alloy v1.19.2 and later, and checked against v1.19.2
 |---|---|---|---|
 | `host_metrics` | `unix` | Host metrics through the embedded node_exporter | Built-in remote_write or `forward_to` |
 | | `kubelet` | The local kubelet's `/metrics`, `/metrics/cadvisor`, `/metrics/probes` and `/metrics/resource` | Built-in remote_write or `forward_to` |
-| | `control_plane` | The local kube-controller-manager, kube-scheduler and etcd | Built-in remote_write or `forward_to` |
+| | `control_plane` | The local kube-controller-manager, kube-scheduler and etcd, and when the API server's and etcd's certificates expire | Built-in remote_write or `forward_to` |
 | | `containers` | CPU, memory, block I/O and pids of every Docker or Podman container, from cgroups through cAdvisor | Built-in remote_write or `forward_to` |
 | `host_logs` | `journal`, `files`, `syslog` | The systemd journal, text files under `/var/log`, and syslog received over the network | Built-in loki.write or `forward_to` |
 | `container_metrics` | `apps` | Metrics that apps inside Docker or Podman containers expose, from containers that opt in with labels | Built-in remote_write |
