@@ -77,7 +77,9 @@ jobs:
       - name: Module tests
         # Also after a failure above, so one run reports everything.
         if: ${{ !cancelled() }}
-        run: alloy/test.sh
+        # As root, so that host_metrics is tested from a pod-like network
+        # namespace instead of skipped.
+        run: sudo ALLOY="$(command -v alloy)" alloy/test.sh
 
   yaml:
     name: YAML
