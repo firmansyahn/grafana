@@ -1,0 +1,782 @@
+# Unit tests for kubernetes.yaml. Run them with rules/test.sh: promtool reads
+# plain rule files, not PrometheusRules, so the script writes the groups out as
+# kubernetes.rules.yaml beside a copy of this file.
+#
+# Every rule has a firing case. The cases a rule must NOT fire on are commented
+# where they appear.
+#
+# The kube-state-metrics series carry the labels of their own target (instance,
+# service, and pod for an object that has none) as they do in a cluster, to show
+# that no alert picks them up.
+rule_files:
+  - kubernetes.rules.yaml
+evaluation_interval: 1m
+tests:
+  - name: nodes
+    interval: 1m
+    input_series:
+      - series: kube_node_status_condition{cluster_name="c1", node="n1", condition="Ready", status="true", instance="ksm:8080", pod="ksm-0"}
+        values: 1x5 0x30
+      # Ready again after 3 minutes.
+      - series: kube_node_status_condition{cluster_name="c1", node="n2", condition="Ready", status="true", instance="ksm:8080", pod="ksm-0"}
+        values: 1x5 0x2 1x30
+      - series: kube_node_status_condition{cluster_name="c1", node="n2", condition="DiskPressure", status="true", instance="ksm:8080", pod="ksm-0"}
+        values: 1x40
+      - series: kube_node_status_condition{cluster_name="c1", node="n2", condition="MemoryPressure", status="true", instance="ksm:8080", pod="ksm-0"}
+        values: '0x40'
+      # A node of the same name in another cluster is fine.
+      - series: kube_node_status_condition{cluster_name="c2", node="n1", condition="Ready", status="true", instance="ksm:8080", pod="ksm-0"}
+        values: 1x40
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: KubeNodeNotReady
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: kubernetes
+              cluster_name: c1
+              node: n1
+              instance: n1
+            exp_annotations:
+              description: The kubelet has stopped reporting, or reports that it cannot run pods. Most of the node's pods are started elsewhere after 5 minutes; those of a StatefulSet or with a local volume are not. A control-plane node keeps its etcd vote while it is gone, so a cluster with three of them stops when a second one fails. Check the host first, then the kubelet's log.
+              summary: Node n1 is not ready
+      - eval_time: 12m
+        alertname: KubeNodePressure
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: kubernetes
+              cluster_name: c1
+              node: n2
+              instance: n2
+              condition: DiskPressure
+            exp_annotations:
+              description: The kubelet is short of disk, memory or process IDs. It evicts pods to get some back and takes no new ones until it has.
+              summary: Node n2 reports DiskPressure
+  - name: kube-state-metrics gone from one cluster
+    interval: 1m
+    input_series:
+      - series: kube_node_info{cluster_name="c1", node="n1", instance="ksm:8080"}
+        values: 1x70
+      - series: kube_node_info{cluster_name="c2", node="n1", instance="ksm:8080"}
+        values: 1x120
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: KubeStateMetricsMissing
+        exp_alerts: []
+      - eval_time: 95m
+        alertname: KubeStateMetricsMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: kubernetes
+              cluster_name: c1
+            exp_annotations:
+              description: kube-state-metrics has reported nothing for 20 minutes, although it did within the last 7 days. Until it is back, no alert about this cluster's nodes, pods, workloads or jobs can fire. Check its pod and the Alloy that scrapes it.
+              summary: No object metrics from cluster c1
+  - name: pods, each reported by one rule only
+    interval: 1m
+    input_series:
+      # Crashing. In CrashLoopBackOff every other minute, running in between.
+      - series: kube_pod_container_status_waiting_reason{cluster_name="c1", namespace="a", pod="crash", container="app", reason="CrashLoopBackOff", instance="ksm:8080"}
+        values: 1 _ 1 _ 1 _ 1 _ 1 _ 1 _ 1 _ 1 _ 1 _ 1 _ 1 _ 1 _ 1 _ 1 _ 1 _ 1
+      - series: kube_pod_status_phase{cluster_name="c1", namespace="a", pod="crash", phase="Running", instance="ksm:8080"}
+        values: 1x30
+      - series: kube_pod_status_ready{cluster_name="c1", namespace="a", pod="crash", condition="false", instance="ksm:8080"}
+        values: 1x30
+      # An init container that crashes. Its pod stays in Pending.
+      - series: kube_pod_init_container_status_waiting_reason{cluster_name="c1", namespace="a", pod="crash-init", container="migrate", reason="CrashLoopBackOff", instance="ksm:8080"}
+        values: 1x30
+      - series: kube_pod_status_phase{cluster_name="c1", namespace="a", pod="crash-init", phase="Pending", instance="ksm:8080"}
+        values: 1x30
+      # No image. The reason changes back and forth, and the pod is Pending.
+      - series: kube_pod_container_status_waiting_reason{cluster_name="c1", namespace="a", pod="image", container="app", reason="ErrImagePull", instance="ksm:8080"}
+        values: 1 _ _ 1 _ _ 1 _ _ 1 _ _ 1 _ _ 1 _ _ 1 _ _ 1 _ _ 1 _ _ 1 _ _ 1
+      - series: kube_pod_container_status_waiting_reason{cluster_name="c1", namespace="a", pod="image", container="app", reason="ImagePullBackOff", instance="ksm:8080"}
+        values: _ 1 _ _ 1 _ _ 1 _ _ 1 _ _ 1 _ _ 1 _ _ 1 _ _ 1 _ _ 1 _ _ 1 _ _
+      - series: kube_pod_container_status_waiting_reason{cluster_name="c1", namespace="a", pod="image", container="app", reason="ContainerCreating", instance="ksm:8080"}
+        values: _ _ 1 _ _ 1 _ _ 1 _ _ 1 _ _ 1 _ _ 1 _ _ 1 _ _ 1 _ _ 1 _ _ 1 _
+      - series: kube_pod_status_phase{cluster_name="c1", namespace="a", pod="image", phase="Pending", instance="ksm:8080"}
+        values: 1x30
+      - series: kube_pod_init_container_status_waiting_reason{cluster_name="c1", namespace="a", pod="image-init", container="migrate", reason="CreateContainerConfigError", instance="ksm:8080"}
+        values: 1x30
+      - series: kube_pod_status_phase{cluster_name="c1", namespace="a", pod="image-init", phase="Pending", instance="ksm:8080"}
+        values: 1x30
+      # Waits for a volume.
+      - series: kube_pod_container_status_waiting_reason{cluster_name="c1", namespace="a", pod="volume", container="app", reason="ContainerCreating", instance="ksm:8080"}
+        values: 1x30
+      - series: kube_pod_status_phase{cluster_name="c1", namespace="a", pod="volume", phase="Pending", instance="ksm:8080"}
+        values: 1x30
+      # Fits on no node, so it has no containers yet.
+      - series: kube_pod_status_phase{cluster_name="c1", namespace="a", pod="unschedulable", phase="Pending", instance="ksm:8080"}
+        values: 1x30
+      # Runs, and its readiness probe fails.
+      - series: kube_pod_status_phase{cluster_name="c1", namespace="a", pod="probe", phase="Running", instance="ksm:8080"}
+        values: 1x30
+      - series: kube_pod_status_ready{cluster_name="c1", namespace="a", pod="probe", condition="false", instance="ksm:8080"}
+        values: 1x30
+      - series: kube_pod_info{cluster_name="c1", namespace="a", pod="probe", node="n1", instance="ksm:8080"}
+        values: 1x30
+      # Not ready because its node is down, which KubeNodeNotReady reports.
+      - series: kube_pod_status_phase{cluster_name="c1", namespace="a", pod="node-down", phase="Running", instance="ksm:8080"}
+        values: 1x30
+      - series: kube_pod_status_ready{cluster_name="c1", namespace="a", pod="node-down", condition="false", instance="ksm:8080"}
+        values: 1x30
+      - series: kube_pod_info{cluster_name="c1", namespace="a", pod="node-down", node="n2", instance="ksm:8080"}
+        values: 1x30
+      - series: kube_node_status_condition{cluster_name="c1", node="n1", condition="Ready", status="true", instance="ksm:8080"}
+        values: 1x30
+      - series: kube_node_status_condition{cluster_name="c1", node="n2", condition="Ready", status="true", instance="ksm:8080"}
+        values: '0x30'
+      # A finished Job's pod is not ready either.
+      - series: kube_pod_status_phase{cluster_name="c1", namespace="a", pod="done", phase="Succeeded", instance="ksm:8080"}
+        values: 1x30
+      - series: kube_pod_status_phase{cluster_name="c1", namespace="a", pod="done", phase="Running", instance="ksm:8080"}
+        values: '0x30'
+      - series: kube_pod_status_ready{cluster_name="c1", namespace="a", pod="done", condition="false", instance="ksm:8080"}
+        values: 1x30
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: KubeContainerCrashLooping
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: KubeContainerCrashLooping
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: kubernetes
+              cluster_name: c1
+              namespace: a
+              pod: crash
+              container: app
+            exp_annotations:
+              description: 'The container has been in CrashLoopBackOff for 15 minutes: it exits shortly after every start. kubectl logs --previous shows its last output, kubectl describe pod its exit code.'
+              summary: app in a/crash keeps crashing
+          - exp_labels:
+              severity: warning
+              component: kubernetes
+              cluster_name: c1
+              namespace: a
+              pod: crash-init
+              container: migrate
+            exp_annotations:
+              description: 'The container has been in CrashLoopBackOff for 15 minutes: it exits shortly after every start. kubectl logs --previous shows its last output, kubectl describe pod its exit code.'
+              summary: migrate in a/crash-init keeps crashing
+      - eval_time: 20m
+        alertname: KubeContainerCannotStart
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: kubernetes
+              cluster_name: c1
+              namespace: a
+              pod: image
+              container: app
+            exp_annotations:
+              description: Its image cannot be pulled (a wrong name or tag, no credentials, a registry that is down), or the ConfigMap or Secret it refers to does not exist. kubectl describe pod shows which.
+              summary: app in a/image cannot start
+          - exp_labels:
+              severity: warning
+              component: kubernetes
+              cluster_name: c1
+              namespace: a
+              pod: image-init
+              container: migrate
+            exp_annotations:
+              description: Its image cannot be pulled (a wrong name or tag, no credentials, a registry that is down), or the ConfigMap or Secret it refers to does not exist. kubectl describe pod shows which.
+              summary: migrate in a/image-init cannot start
+      - eval_time: 20m
+        alertname: KubePodPending
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: kubernetes
+              cluster_name: c1
+              namespace: a
+              pod: volume
+            exp_annotations:
+              description: For 15 minutes no node has had room for the pod, one of its volumes cannot be attached or mounted, or an init container has not finished. The events in kubectl describe pod say which.
+              summary: Pod a/volume is stuck in Pending
+          - exp_labels:
+              severity: warning
+              component: kubernetes
+              cluster_name: c1
+              namespace: a
+              pod: unschedulable
+            exp_annotations:
+              description: For 15 minutes no node has had room for the pod, one of its volumes cannot be attached or mounted, or an init container has not finished. The events in kubectl describe pod say which.
+              summary: Pod a/unschedulable is stuck in Pending
+      - eval_time: 20m
+        alertname: KubePodNotReady
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: kubernetes
+              cluster_name: c1
+              namespace: a
+              pod: probe
+            exp_annotations:
+              description: Its containers run, but its readiness probe has failed for 15 minutes, so no Service sends it traffic. The events in kubectl describe pod show the probe's error; the pod's log usually shows what it waits for.
+              summary: Pod a/probe runs but is not ready
+  - name: restarts
+    interval: 5m
+    input_series:
+      # One restart an hour, for hours.
+      - series: kube_pod_container_status_restarts_total{cluster_name="c1", namespace="a", pod="p1", container="app", instance="ksm:8080"}
+        values: 0x7 1x11 2x11 3x11 4x11 5x11 6x11 7x11 8x11 9x11
+      - series: kube_pod_container_status_last_terminated_reason{cluster_name="c1", namespace="a", pod="p1", container="app", reason="Error", instance="ksm:8080"}
+        values: 1x115
+      # Five in the first hour, then never again.
+      - series: kube_pod_container_status_restarts_total{cluster_name="c1", namespace="a", pod="p2", container="app", instance="ksm:8080"}
+        values: 0 1 2 3 4 5x110
+      # Killed for its memory once, after 3 hours.
+      - series: kube_pod_container_status_restarts_total{cluster_name="c1", namespace="a", pod="p3", container="app", instance="ksm:8080"}
+        values: 2x36 3x78
+      - series: kube_pod_container_status_last_terminated_reason{cluster_name="c1", namespace="a", pod="p3", container="app", reason="OOMKilled", instance="ksm:8080"}
+        values: _x37 1x78
+      # Killed for its memory long ago, and not restarted since.
+      - series: kube_pod_container_status_restarts_total{cluster_name="c1", namespace="a", pod="p4", container="app", instance="ksm:8080"}
+        values: 7x115
+      - series: kube_pod_container_status_last_terminated_reason{cluster_name="c1", namespace="a", pod="p4", container="app", reason="OOMKilled", instance="ksm:8080"}
+        values: 1x115
+    alert_rule_test:
+      - eval_time: 200m
+        alertname: KubeContainerKeepsRestarting
+        exp_alerts: []
+      - eval_time: 420m
+        alertname: KubeContainerKeepsRestarting
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: kubernetes
+              cluster_name: c1
+              namespace: a
+              pod: p1
+              container: app
+            exp_annotations:
+              description: The container runs for a while, stops, and is started again, over and over. Common causes are a failing liveness probe, a memory limit that is reached slowly, and for controllers a lost leader lease, which points at a slow API server or etcd when several of them restart. kubectl logs --previous shows its last output.
+              summary: app in a/p1 restarted in 6 of the last 6 hours
+      - eval_time: 210m
+        alertname: KubeContainerOOMKilled
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: kubernetes
+              cluster_name: c1
+              namespace: a
+              pod: p3
+              container: app
+            exp_annotations:
+              description: The container went over its memory limit within the last hour and was restarted. Find what makes it grow, or raise the limit.
+              summary: app in a/p3 was killed for its memory
+      # Over an hour later.
+      - eval_time: 270m
+        alertname: KubeContainerOOMKilled
+        exp_alerts: []
+  - name: workloads without a ready pod
+    interval: 1m
+    input_series:
+      - series: kube_deployment_spec_replicas{cluster_name="c1", namespace="a", deployment="web", instance="ksm:8080", pod="ksm-0"}
+        values: 2x30
+      - series: kube_deployment_status_replicas_available{cluster_name="c1", namespace="a", deployment="web", instance="ksm:8080", pod="ksm-0"}
+        values: '0x30'
+      - series: kube_deployment_status_replicas{cluster_name="c1", namespace="a", deployment="web", instance="ksm:8080", pod="ksm-0"}
+        values: 2x30
+      # One of two left: its pods are reported, not the Deployment.
+      - series: kube_deployment_spec_replicas{cluster_name="c1", namespace="a", deployment="half", instance="ksm:8080", pod="ksm-0"}
+        values: 2x30
+      - series: kube_deployment_status_replicas_available{cluster_name="c1", namespace="a", deployment="half", instance="ksm:8080", pod="ksm-0"}
+        values: 1x30
+      # Scaled to zero on purpose.
+      - series: kube_deployment_spec_replicas{cluster_name="c1", namespace="a", deployment="off", instance="ksm:8080", pod="ksm-0"}
+        values: '0x30'
+      - series: kube_deployment_status_replicas_available{cluster_name="c1", namespace="a", deployment="off", instance="ksm:8080", pod="ksm-0"}
+        values: '0x30'
+      - series: kube_statefulset_replicas{cluster_name="c1", namespace="a", statefulset="db", instance="ksm:8080", pod="ksm-0"}
+        values: 1x30
+      - series: kube_statefulset_status_replicas_ready{cluster_name="c1", namespace="a", statefulset="db", instance="ksm:8080", pod="ksm-0"}
+        values: '0x30'
+      - series: kube_daemonset_status_desired_number_scheduled{cluster_name="c1", namespace="a", daemonset="agent", instance="ksm:8080", pod="ksm-0"}
+        values: 3x30
+      - series: kube_daemonset_status_number_ready{cluster_name="c1", namespace="a", daemonset="agent", instance="ksm:8080", pod="ksm-0"}
+        values: '0x30'
+      # Selects no node.
+      - series: kube_daemonset_status_desired_number_scheduled{cluster_name="c1", namespace="a", daemonset="gpu", instance="ksm:8080", pod="ksm-0"}
+        values: '0x30'
+      - series: kube_daemonset_status_number_ready{cluster_name="c1", namespace="a", daemonset="gpu", instance="ksm:8080", pod="ksm-0"}
+        values: '0x30'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: KubeWorkloadUnavailable
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: KubeWorkloadUnavailable
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: kubernetes
+              cluster_name: c1
+              namespace: a
+              deployment: web
+              workload: Deployment web
+            exp_annotations:
+              description: It should have at least one, and has had none for 5 minutes, so whatever it serves is down. The alerts about its pods, or kubectl describe on the workload and its pods, say why.
+              summary: Deployment web in a has no pod that is ready
+          - exp_labels:
+              severity: critical
+              component: kubernetes
+              cluster_name: c1
+              namespace: a
+              statefulset: db
+              workload: StatefulSet db
+            exp_annotations:
+              description: It should have at least one, and has had none for 5 minutes, so whatever it serves is down. The alerts about its pods, or kubectl describe on the workload and its pods, say why.
+              summary: StatefulSet db in a has no pod that is ready
+          - exp_labels:
+              severity: critical
+              component: kubernetes
+              cluster_name: c1
+              namespace: a
+              daemonset: agent
+              workload: DaemonSet agent
+            exp_annotations:
+              description: It should have at least one, and has had none for 5 minutes, so whatever it serves is down. The alerts about its pods, or kubectl describe on the workload and its pods, say why.
+              summary: DaemonSet agent in a has no pod that is ready
+  - name: pods that were never created
+    interval: 1m
+    input_series:
+      - series: kube_deployment_spec_replicas{cluster_name="c1", namespace="a", deployment="web", instance="ksm:8080", pod="ksm-0"}
+        values: 3x30
+      - series: kube_deployment_status_replicas{cluster_name="c1", namespace="a", deployment="web", instance="ksm:8080", pod="ksm-0"}
+        values: 1x30
+      # Created, whatever state they are in.
+      - series: kube_deployment_spec_replicas{cluster_name="c1", namespace="a", deployment="ok", instance="ksm:8080", pod="ksm-0"}
+        values: 3x30
+      - series: kube_deployment_status_replicas{cluster_name="c1", namespace="a", deployment="ok", instance="ksm:8080", pod="ksm-0"}
+        values: 3x30
+      - series: kube_statefulset_replicas{cluster_name="c1", namespace="a", statefulset="db", instance="ksm:8080", pod="ksm-0"}
+        values: 3x30
+      - series: kube_statefulset_status_replicas{cluster_name="c1", namespace="a", statefulset="db", instance="ksm:8080", pod="ksm-0"}
+        values: 1x30
+      - series: kube_statefulset_status_replicas_ready{cluster_name="c1", namespace="a", statefulset="db", instance="ksm:8080", pod="ksm-0"}
+        values: 1x30
+      # Waits for its first pod before it creates the second.
+      - series: kube_statefulset_replicas{cluster_name="c1", namespace="a", statefulset="ordered", instance="ksm:8080", pod="ksm-0"}
+        values: 3x30
+      - series: kube_statefulset_status_replicas{cluster_name="c1", namespace="a", statefulset="ordered", instance="ksm:8080", pod="ksm-0"}
+        values: 1x30
+      - series: kube_statefulset_status_replicas_ready{cluster_name="c1", namespace="a", statefulset="ordered", instance="ksm:8080", pod="ksm-0"}
+        values: '0x30'
+      - series: kube_daemonset_status_desired_number_scheduled{cluster_name="c1", namespace="a", daemonset="agent", instance="ksm:8080", pod="ksm-0"}
+        values: 5x30
+      - series: kube_daemonset_status_current_number_scheduled{cluster_name="c1", namespace="a", daemonset="agent", instance="ksm:8080", pod="ksm-0"}
+        values: 4x30
+    alert_rule_test:
+      - eval_time: 16m
+        alertname: KubePodsNotCreated
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: kubernetes
+              cluster_name: c1
+              namespace: a
+              deployment: web
+              workload: Deployment web
+            exp_annotations:
+              description: 'Some of its pods have not been created for 15 minutes. Something refuses them: a resource quota, Pod Security, an admission webhook that is down, or a service account that does not exist. The events in kubectl describe on the workload, or on a Deployment''s ReplicaSet, have the error.'
+              summary: Deployment web in a cannot create all of its 3 pods
+          - exp_labels:
+              severity: warning
+              component: kubernetes
+              cluster_name: c1
+              namespace: a
+              statefulset: db
+              workload: StatefulSet db
+            exp_annotations:
+              description: 'Some of its pods have not been created for 15 minutes. Something refuses them: a resource quota, Pod Security, an admission webhook that is down, or a service account that does not exist. The events in kubectl describe on the workload, or on a Deployment''s ReplicaSet, have the error.'
+              summary: StatefulSet db in a cannot create all of its 3 pods
+          - exp_labels:
+              severity: warning
+              component: kubernetes
+              cluster_name: c1
+              namespace: a
+              daemonset: agent
+              workload: DaemonSet agent
+            exp_annotations:
+              description: 'Some of its pods have not been created for 15 minutes. Something refuses them: a resource quota, Pod Security, an admission webhook that is down, or a service account that does not exist. The events in kubectl describe on the workload, or on a Deployment''s ReplicaSet, have the error.'
+              summary: DaemonSet agent in a cannot create all of its 5 pods
+  # Times are seconds since 1970, and the tests start at 0.
+  - name: jobs
+    interval: 5m
+    input_series:
+      # Failed at 1h. It belongs to no CronJob.
+      - series: kube_job_failed{cluster_name="c1", namespace="a", job_name="migrate", condition="true", instance="ksm:8080", pod="ksm-0"}
+        values: _x12 1x320
+      - series: kube_job_status_start_time{cluster_name="c1", namespace="a", job_name="migrate", instance="ksm:8080", pod="ksm-0"}
+        values: _x12 3600x320
+      # Two runs of a CronJob, both failed: one alert, about the later one.
+      - series: kube_job_failed{cluster_name="c1", namespace="a", job_name="backup-29000060", condition="true", instance="ksm:8080", pod="ksm-0"}
+        values: _x12 1x320
+      - series: kube_job_status_start_time{cluster_name="c1", namespace="a", job_name="backup-29000060", instance="ksm:8080", pod="ksm-0"}
+        values: _x12 3600x320
+      - series: kube_job_failed{cluster_name="c1", namespace="a", job_name="backup-29000120", condition="true", instance="ksm:8080", pod="ksm-0"}
+        values: _x24 1x308
+      - series: kube_job_status_start_time{cluster_name="c1", namespace="a", job_name="backup-29000120", instance="ksm:8080", pod="ksm-0"}
+        values: _x24 7200x308
+      # The last run that worked was before that.
+      - series: kube_cronjob_status_last_successful_time{cluster_name="c1", namespace="a", cronjob="backup", instance="ksm:8080", pod="ksm-0"}
+        values: 600x332
+      # Failed once at 1h, and the next run at 2h worked. The failed Job stays.
+      - series: kube_job_failed{cluster_name="c1", namespace="a", job_name="sync-29000060", condition="true", instance="ksm:8080", pod="ksm-0"}
+        values: _x12 1x320
+      - series: kube_job_status_start_time{cluster_name="c1", namespace="a", job_name="sync-29000060", instance="ksm:8080", pod="ksm-0"}
+        values: _x12 3600x320
+      - series: kube_job_failed{cluster_name="c1", namespace="a", job_name="sync-29000120", condition="true", instance="ksm:8080", pod="ksm-0"}
+        values: _x24 0x308
+      - series: kube_job_status_start_time{cluster_name="c1", namespace="a", job_name="sync-29000120", instance="ksm:8080", pod="ksm-0"}
+        values: _x24 7200x308
+      - series: kube_cronjob_status_last_successful_time{cluster_name="c1", namespace="a", cronjob="sync", instance="ksm:8080", pod="ksm-0"}
+        values: 600x24 7260x307
+      # Still running.
+      - series: kube_job_failed{cluster_name="c1", namespace="a", job_name="report", condition="true", instance="ksm:8080", pod="ksm-0"}
+        values: '0x332'
+      - series: kube_job_status_start_time{cluster_name="c1", namespace="a", job_name="report", instance="ksm:8080", pod="ksm-0"}
+        values: 60x332
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: KubeJobFailed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: kubernetes
+              cluster_name: c1
+              namespace: a
+              workload: Job migrate
+            exp_annotations:
+              description: The Job gave up after its retries or ran into its deadline, and a CronJob's next run has not succeeded since. The logs of the Job's pods say why, as long as Kubernetes keeps them.
+              summary: Job migrate in a failed
+          - exp_labels:
+              severity: warning
+              component: kubernetes
+              cluster_name: c1
+              namespace: a
+              workload: Job backup
+            exp_annotations:
+              description: The Job gave up after its retries or ran into its deadline, and a CronJob's next run has not succeeded since. The logs of the Job's pods say why, as long as Kubernetes keeps them.
+              summary: Job backup in a failed
+          - exp_labels:
+              severity: warning
+              component: kubernetes
+              cluster_name: c1
+              namespace: a
+              workload: Job sync
+            exp_annotations:
+              description: The Job gave up after its retries or ran into its deadline, and a CronJob's next run has not succeeded since. The logs of the Job's pods say why, as long as Kubernetes keeps them.
+              summary: Job sync in a failed
+      - eval_time: 3h
+        alertname: KubeJobFailed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: kubernetes
+              cluster_name: c1
+              namespace: a
+              workload: Job migrate
+            exp_annotations:
+              description: The Job gave up after its retries or ran into its deadline, and a CronJob's next run has not succeeded since. The logs of the Job's pods say why, as long as Kubernetes keeps them.
+              summary: Job migrate in a failed
+          - exp_labels:
+              severity: warning
+              component: kubernetes
+              cluster_name: c1
+              namespace: a
+              workload: Job backup
+            exp_annotations:
+              description: The Job gave up after its retries or ran into its deadline, and a CronJob's next run has not succeeded since. The logs of the Job's pods say why, as long as Kubernetes keeps them.
+              summary: Job backup in a failed
+      # A day after the last failure, although the failed Jobs are still there.
+      - eval_time: 27h
+        alertname: KubeJobFailed
+        exp_alerts: []
+  - name: persistent volumes
+    interval: 1m
+    input_series:
+      # Mounted on two nodes, so reported twice.
+      - series: kubelet_volume_stats_available_bytes{cluster_name="c1", namespace="a", persistentvolumeclaim="shared", instance="n1", job="kubelet"}
+        values: 8x60
+      - series: kubelet_volume_stats_capacity_bytes{cluster_name="c1", namespace="a", persistentvolumeclaim="shared", instance="n1", job="kubelet"}
+        values: 100x60
+      - series: kubelet_volume_stats_available_bytes{cluster_name="c1", namespace="a", persistentvolumeclaim="shared", instance="n2", job="kubelet"}
+        values: 8x60
+      - series: kubelet_volume_stats_capacity_bytes{cluster_name="c1", namespace="a", persistentvolumeclaim="shared", instance="n2", job="kubelet"}
+        values: 100x60
+      - series: kubelet_volume_stats_available_bytes{cluster_name="c1", namespace="a", persistentvolumeclaim="db", instance="n1", job="kubelet"}
+        values: 3x60
+      - series: kubelet_volume_stats_capacity_bytes{cluster_name="c1", namespace="a", persistentvolumeclaim="db", instance="n1", job="kubelet"}
+        values: 100x60
+      - series: kubelet_volume_stats_inodes_free{cluster_name="c1", namespace="a", persistentvolumeclaim="db", instance="n1", job="kubelet"}
+        values: 1x60
+      - series: kubelet_volume_stats_inodes{cluster_name="c1", namespace="a", persistentvolumeclaim="db", instance="n1", job="kubelet"}
+        values: 100x60
+      # CephFS has no fixed number of inodes.
+      - series: kubelet_volume_stats_inodes_free{cluster_name="c1", namespace="a", persistentvolumeclaim="shared", instance="n1", job="kubelet"}
+        values: '0x60'
+      - series: kubelet_volume_stats_inodes{cluster_name="c1", namespace="a", persistentvolumeclaim="shared", instance="n1", job="kubelet"}
+        values: '0x60'
+    alert_rule_test:
+      - eval_time: 16m
+        alertname: KubePersistentVolumeAlmostFull
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: kubernetes
+              cluster_name: c1
+              namespace: a
+              persistentvolumeclaim: shared
+            exp_annotations:
+              description: Once a volume is full its pod fails to write, and a database usually stops and does not start again. Clean it up, or raise the claim's storage request if its StorageClass allows expansion.
+              summary: Volume a/shared has 8% free
+          - exp_labels:
+              severity: warning
+              component: kubernetes
+              cluster_name: c1
+              namespace: a
+              persistentvolumeclaim: db
+            exp_annotations:
+              description: Once a volume is full its pod fails to write, and a database usually stops and does not start again. Clean it up, or raise the claim's storage request if its StorageClass allows expansion.
+              summary: Volume a/db has 3% free
+          - exp_labels:
+              severity: critical
+              component: kubernetes
+              cluster_name: c1
+              namespace: a
+              persistentvolumeclaim: db
+            exp_annotations:
+              description: Once a volume is full its pod fails to write, and a database usually stops and does not start again. Clean it up, or raise the claim's storage request if its StorageClass allows expansion.
+              summary: Volume a/db has 3% free
+      - eval_time: 32m
+        alertname: KubePersistentVolumeInodesLow
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: kubernetes
+              cluster_name: c1
+              namespace: a
+              persistentvolumeclaim: db
+            exp_annotations:
+              description: Without a free inode no new file can be created, however much space is left. Usually millions of small files that nothing cleans up.
+              summary: Volume a/db has 1% of its inodes left
+  - name: a persistent volume that fills up
+    interval: 5m
+    input_series:
+      # From 25% free, down 1.2 points an hour: 18% after 6 hours.
+      - series: kubelet_volume_stats_available_bytes{cluster_name="c1", namespace="a", persistentvolumeclaim="db", instance="n1", job="kubelet"}
+        values: 25-0.1x120
+      - series: kubelet_volume_stats_capacity_bytes{cluster_name="c1", namespace="a", persistentvolumeclaim="db", instance="n1", job="kubelet"}
+        values: 100x120
+      # Low, but not moving.
+      - series: kubelet_volume_stats_available_bytes{cluster_name="c1", namespace="a", persistentvolumeclaim="logs", instance="n1", job="kubelet"}
+        values: 18x120
+      - series: kubelet_volume_stats_capacity_bytes{cluster_name="c1", namespace="a", persistentvolumeclaim="logs", instance="n1", job="kubelet"}
+        values: 100x120
+    alert_rule_test:
+      - eval_time: 6h
+        alertname: KubePersistentVolumeFillingUp
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: kubernetes
+              cluster_name: c1
+              namespace: a
+              persistentvolumeclaim: db
+            exp_annotations:
+              description: At the rate of the last 6 hours the volume is full within a day. Clean it up, or raise the claim's storage request if its StorageClass allows expansion.
+              summary: Volume a/db is filling up, 17.8% free
+  # Times are seconds since 1970, and the tests start at 0.
+  - name: certificates and control plane
+    interval: 2m
+    input_series:
+      # 20 days, 5 days, and 200 days.
+      - series: probe_ssl_earliest_cert_expiry{cluster_name="c1", instance="m1", node="m1", job="kube-certificates", certificate="kube-apiserver"}
+        values: 1728000x20
+      - series: probe_ssl_earliest_cert_expiry{cluster_name="c1", instance="m2", node="m2", job="kube-certificates", certificate="etcd"}
+        values: 432000x20
+      - series: probe_ssl_earliest_cert_expiry{cluster_name="c1", instance="m3", node="m3", job="kube-certificates", certificate="etcd"}
+        values: 17280000x20
+      # A website somebody else probes.
+      - series: probe_ssl_earliest_cert_expiry{instance="https://example.com", job="integrations/blackbox"}
+        values: 432000x20
+      - series: probe_success{cluster_name="c1", instance="m1", node="m1", job="kube-certificates", certificate="etcd"}
+        values: '0x20'
+      - series: probe_success{cluster_name="c1", instance="m2", node="m2", job="kube-certificates", certificate="etcd"}
+        values: 1x20
+      - series: probe_success{instance="https://example.com", job="integrations/blackbox"}
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: KubeCertificateExpiringSoon
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: kubernetes
+              cluster_name: c1
+              instance: m1
+              node: m1
+              job: kube-certificates
+              certificate: kube-apiserver
+            exp_annotations:
+              description: 'kubeadm''s certificates last one year, and only kubeadm upgrade or kubeadm certs renew replaces them. Once this one expires, nothing can connect to the API server or etcd on this node any more. The node''s other certificates usually expire on the same day: kubeadm certs check-expiration lists them. After renewing, restart the control-plane pods, one node at a time.'
+              summary: The kube-apiserver certificate on m1 expires on 1970-01-21 00:00:00 +0000 UTC
+          - exp_labels:
+              severity: warning
+              component: kubernetes
+              cluster_name: c1
+              instance: m2
+              node: m2
+              job: kube-certificates
+              certificate: etcd
+            exp_annotations:
+              description: 'kubeadm''s certificates last one year, and only kubeadm upgrade or kubeadm certs renew replaces them. Once this one expires, nothing can connect to the API server or etcd on this node any more. The node''s other certificates usually expire on the same day: kubeadm certs check-expiration lists them. After renewing, restart the control-plane pods, one node at a time.'
+              summary: The etcd certificate on m2 expires on 1970-01-06 00:00:00 +0000 UTC
+          - exp_labels:
+              severity: critical
+              component: kubernetes
+              cluster_name: c1
+              instance: m2
+              node: m2
+              job: kube-certificates
+              certificate: etcd
+            exp_annotations:
+              description: 'kubeadm''s certificates last one year, and only kubeadm upgrade or kubeadm certs renew replaces them. Once this one expires, nothing can connect to the API server or etcd on this node any more. The node''s other certificates usually expire on the same day: kubeadm certs check-expiration lists them. After renewing, restart the control-plane pods, one node at a time.'
+              summary: The etcd certificate on m2 expires on 1970-01-06 00:00:00 +0000 UTC
+      - eval_time: 12m
+        alertname: KubeControlPlaneDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: kubernetes
+              cluster_name: c1
+              instance: m1
+              node: m1
+              job: kube-certificates
+              certificate: etcd
+            exp_annotations:
+              description: For 10 minutes the node has not been able to open a TLS connection to its own API server or etcd. The others keep the cluster going for now, but an etcd cluster of three stops when a second member fails. Its container's log is in /var/log/pods/ on the node; crictl ps -a shows whether it starts at all.
+              summary: etcd on m1 does not answer
+  - name: etcd
+    interval: 1m
+    input_series:
+      - series: etcd_server_has_leader{cluster_name="c1", instance="m1", job="kube-etcd"}
+        values: 1x5 0x30
+      # Another etcd, which postgres-metrics.yaml covers.
+      - series: etcd_server_has_leader{instance="db1", job="integrations/etcd"}
+        values: '0x35'
+      - series: etcd_server_leader_changes_seen_total{cluster_name="c1", instance="m1", job="kube-etcd"}
+        values: 0+1x35
+      - series: etcd_server_leader_changes_seen_total{cluster_name="c1", instance="m2", job="kube-etcd"}
+        values: 3x15 4x20
+      # All writes take between 0.5 and 1 second.
+      - series: etcd_disk_wal_fsync_duration_seconds_bucket{cluster_name="c1", instance="m1", job="kube-etcd", le="0.5"}
+        values: '0x35'
+      - series: etcd_disk_wal_fsync_duration_seconds_bucket{cluster_name="c1", instance="m1", job="kube-etcd", le="1"}
+        values: 0+100x35
+      - series: etcd_disk_wal_fsync_duration_seconds_bucket{cluster_name="c1", instance="m1", job="kube-etcd", le="+Inf"}
+        values: 0+100x35
+      - series: etcd_disk_backend_commit_duration_seconds_bucket{cluster_name="c1", instance="m1", job="kube-etcd", le="0.25"}
+        values: '0x35'
+      - series: etcd_disk_backend_commit_duration_seconds_bucket{cluster_name="c1", instance="m1", job="kube-etcd", le="0.5"}
+        values: 0+100x35
+      - series: etcd_disk_backend_commit_duration_seconds_bucket{cluster_name="c1", instance="m1", job="kube-etcd", le="+Inf"}
+        values: 0+100x35
+      # Fast enough.
+      - series: etcd_disk_wal_fsync_duration_seconds_bucket{cluster_name="c1", instance="m2", job="kube-etcd", le="0.5"}
+        values: 0+100x35
+      - series: etcd_disk_wal_fsync_duration_seconds_bucket{cluster_name="c1", instance="m2", job="kube-etcd", le="+Inf"}
+        values: 0+100x35
+      - series: etcd_mvcc_db_total_size_in_bytes{cluster_name="c1", instance="m1", job="kube-etcd"}
+        values: 85x35
+      - series: etcd_server_quota_backend_bytes{cluster_name="c1", instance="m1", job="kube-etcd"}
+        values: 100x35
+      - series: etcd_mvcc_db_total_size_in_bytes{cluster_name="c1", instance="m2", job="kube-etcd"}
+        values: 97x35
+      - series: etcd_server_quota_backend_bytes{cluster_name="c1", instance="m2", job="kube-etcd"}
+        values: 100x35
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: KubeEtcdNoLeader
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: kubernetes
+              cluster_name: c1
+              instance: m1
+              job: kube-etcd
+            exp_annotations:
+              description: 'Without a leader etcd takes no writes, so nothing in the cluster can change: no pod is scheduled and no lease renewed. Most members are down, or they cannot reach each other.'
+              summary: etcd on m1 has no leader
+      - eval_time: 25m
+        alertname: KubeEtcdLeaderChanges
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: kubernetes
+              cluster_name: c1
+              instance: m1
+              job: kube-etcd
+            exp_annotations:
+              description: Every election stops the API server's writes for a moment, and controllers that lose their lease meanwhile restart. The cause is nearly always a slow disk under etcd or a node short of CPU or memory, less often the network.
+              summary: etcd on m1 saw 15 leader changes in 15 minutes
+      - eval_time: 15m
+        alertname: KubeEtcdSlowFsync
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: kubernetes
+              cluster_name: c1
+              instance: m1
+              job: kube-etcd
+            exp_annotations:
+              description: That is the 99th percentile of its WAL fsync; etcd wants less than 10ms. A member this slow misses heartbeats and sets off elections. Give etcd's data directory a faster disk, or one it does not share.
+              summary: etcd on m1 needs 995ms to write to disk
+      - eval_time: 15m
+        alertname: KubeEtcdSlowCommit
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: kubernetes
+              cluster_name: c1
+              instance: m1
+              job: kube-etcd
+            exp_annotations:
+              description: That is the 99th percentile of its backend commit; etcd wants less than 25ms. API requests that change something wait for it. The disk under etcd's data directory is too slow or too busy.
+              summary: etcd on m1 needs 497.5ms to commit
+      - eval_time: 12m
+        alertname: KubeEtcdDatabaseAlmostFull
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: kubernetes
+              cluster_name: c1
+              instance: m1
+              job: kube-etcd
+            exp_annotations:
+              description: At its quota etcd raises a NOSPACE alarm and refuses every write, and the cluster is read-only until someone clears it. Defragment the members one at a time (etcdctl defrag). If that frees little, find what fills it, usually events or a controller's custom resources, or raise --quota-backend-bytes.
+              summary: The etcd database on m1 is at 85% of its quota
+          - exp_labels:
+              severity: warning
+              component: kubernetes
+              cluster_name: c1
+              instance: m2
+              job: kube-etcd
+            exp_annotations:
+              description: At its quota etcd raises a NOSPACE alarm and refuses every write, and the cluster is read-only until someone clears it. Defragment the members one at a time (etcdctl defrag). If that frees little, find what fills it, usually events or a controller's custom resources, or raise --quota-backend-bytes.
+              summary: The etcd database on m2 is at 97% of its quota
+          - exp_labels:
+              severity: critical
+              component: kubernetes
+              cluster_name: c1
+              instance: m2
+              job: kube-etcd
+            exp_annotations:
+              description: At its quota etcd raises a NOSPACE alarm and refuses every write, and the cluster is read-only until someone clears it. Defragment the members one at a time (etcdctl defrag). If that frees little, find what fills it, usually events or a controller's custom resources, or raise --quota-backend-bytes.
+              summary: The etcd database on m2 is at 97% of its quota
