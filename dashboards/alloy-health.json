@@ -252,7 +252,8 @@
           "type": "prometheus",
           "uid": "${prometheus_datasource}"
         },
-        "definition": "label_values(alloy_component_controller_running_components{cluster_name=~\"$cluster_name\", job=~\"$job\", instance=~\"$instance\"}, component_path)",
+        "definition": "label_values(prometheus_remote_storage_highest_timestamp_in_seconds{cluster_name=~\"$cluster_name\", job=~\"$job\", instance=~\"$instance\"}, component_path)",
+        "description": "Applies to Remote Write Lag only.",
         "includeAll": true,
         "label": "Component / pipeline",
         "multi": true,
@@ -260,7 +261,7 @@
         "options": [],
         "query": {
           "qryType": 1,
-          "query": "label_values(alloy_component_controller_running_components{cluster_name=~\"$cluster_name\", job=~\"$job\", instance=~\"$instance\"}, component_path)",
+          "query": "label_values(prometheus_remote_storage_highest_timestamp_in_seconds{cluster_name=~\"$cluster_name\", job=~\"$job\", instance=~\"$instance\"}, component_path)",
           "refId": "component_path"
         },
         "refresh": 2,
@@ -857,7 +858,7 @@
         "type": "prometheus",
         "uid": "${prometheus_datasource}"
       },
-      "description": "Network RX/TX per instance (bytes/sec), from the Alloy process resource metrics.",
+      "description": "Network RX/TX per instance (bits/sec), from the Alloy process resource metrics.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1038,7 +1039,7 @@
               }
             ]
           },
-          "unit": "s"
+          "unit": "short"
         },
         "overrides": []
       },
@@ -1186,7 +1187,7 @@
             "uid": "${prometheus_datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (health_type) (alloy_component_controller_running_components{cluster_name=~\"$cluster_name\", job=~\"$job\", instance=~\"$instance\", component_path=~\"$component_path\"})",
+          "expr": "sum by (health_type) (alloy_component_controller_running_components{cluster_name=~\"$cluster_name\", job=~\"$job\", instance=~\"$instance\"})",
           "legendFormat": "{{health_type}}",
           "refId": "A",
           "range": true
@@ -1267,7 +1268,7 @@
             "uid": "${prometheus_datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (le) (alloy_component_evaluation_seconds_bucket:rate5m{cluster_name=~\"$cluster_name\", job=~\"$job\", instance=~\"$instance\", component_path=~\"$component_path\"})",
+          "expr": "sum by (le) (alloy_component_evaluation_seconds_bucket:rate5m{cluster_name=~\"$cluster_name\", job=~\"$job\", instance=~\"$instance\"})",
           "legendFormat": "{{le}}",
           "refId": "A"
         }
@@ -1347,7 +1348,7 @@
             "uid": "${prometheus_datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (le) (alloy_component_dependencies_wait_seconds_bucket:rate5m{cluster_name=~\"$cluster_name\", job=~\"$job\", instance=~\"$instance\", component_path=~\"$component_path\"})",
+          "expr": "sum by (le) (alloy_component_dependencies_wait_seconds_bucket:rate5m{cluster_name=~\"$cluster_name\", job=~\"$job\", instance=~\"$instance\"})",
           "legendFormat": "{{le}}",
           "refId": "A"
         }
@@ -1373,7 +1374,7 @@
         "type": "prometheus",
         "uid": "${prometheus_datasource}"
       },
-      "description": "Distinct peer-counts seen across the fleet. Healthy = 1 (every node agrees on the same peer count). >1 means the gossip ring is SPLIT: nodes disagree on membership, so targets get double-owned and scraped twice -- the cause of err-mimir-sample-out-of-order. This is the at-a-glance convergence check.",
+      "description": "Distinct peer-counts seen across the fleet. Healthy = 1 (every node agrees on the same peer count). >1 means the gossip ring is SPLIT: nodes disagree on membership, so targets get double-owned and scraped twice -- the cause of err-mimir-sample-out-of-order. This is the at-a-glance convergence check. A split into two equal halves shows 1 as well; the alert AlloyClusterRingSplit finds that.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1433,7 +1434,7 @@
             "uid": "${prometheus_datasource}"
           },
           "editorMode": "code",
-          "expr": "count(count by (cluster_node_peers) (cluster_node_peers{cluster_name=~\"$cluster_name\", job=~\"$job\", instance=~\"$instance\"})) or vector(0)",
+          "expr": "count(count_values(\"peers\", sum by (instance) (cluster_node_peers{cluster_name=~\"$cluster_name\", job=~\"$job\", instance=~\"$instance\"}))) or vector(0)",
           "legendFormat": "distinct peer counts",
           "refId": "A"
         }
@@ -1530,7 +1531,7 @@
             "uid": "${prometheus_datasource}"
           },
           "editorMode": "code",
-          "expr": "cluster_node_peers{cluster_name=~\"$cluster_name\", job=~\"$job\", instance=~\"$instance\"}",
+          "expr": "sum by (instance) (cluster_node_peers{cluster_name=~\"$cluster_name\", job=~\"$job\", instance=~\"$instance\"})",
           "legendFormat": "{{instance}}",
           "refId": "A"
         }
@@ -2040,7 +2041,7 @@
         "type": "prometheus",
         "uid": "${prometheus_datasource}"
       },
-      "description": "Go garbage-collection stop-the-world pause duration per instance (p99 and max from the GC summary). Rising pauses mean the collector is spending real wall-clock frozen in GC -- which shows up as evaluation queue depth and scrape jitter elsewhere. Sub-millisecond is healthy; tens of ms sustained signals heap pressure. (Pinned to job=\"integrations/self\" -- Alloy's own self-metrics -- since go_*/process_* are generic Go metrics emitted by every Go workload on the cluster; the $job selector does not apply here.)",
+      "description": "Go garbage-collection stop-the-world pause duration per instance (p75 and max from the GC summary). Rising pauses mean the collector is spending real wall-clock frozen in GC -- which shows up as evaluation queue depth and scrape jitter elsewhere. Sub-millisecond is healthy; tens of ms sustained signals heap pressure. (Pinned to job=\"integrations/self\" -- Alloy's own self-metrics -- since go_*/process_* are generic Go metrics emitted by every Go workload on the cluster; the $job selector does not apply here.)",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -2125,7 +2126,7 @@
             "uid": "${prometheus_datasource}"
           },
           "editorMode": "code",
-          "expr": "go_gc_duration_seconds{cluster_name=~\"$cluster_name\", job=\"integrations/self\", instance=~\"$instance\", quantile=\"1\"}",
+          "expr": "go_gc_duration_seconds{cluster_name=~\"$cluster_name\", job=\"integrations/self\", instance=~\"$instance\", quantile=~\"1|1.0\"}",
           "legendFormat": "{{instance}} max",
           "refId": "A"
         },
@@ -2140,7 +2141,7 @@
           "refId": "B"
         }
       ],
-      "title": "GC Pause (p99 / max)",
+      "title": "GC Pause (p75 / max)",
       "type": "timeseries"
     },
     {
@@ -3215,7 +3216,7 @@
         "type": "prometheus",
         "uid": "${prometheus_datasource}"
       },
-      "description": "Spans/metrics/logs accepted vs refused by the OTLP receiver, per second. Refused > 0 = the memory_limiter is shedding load or the receiver is rejecting. Emitted once OTLP traffic arrives on 4317/4318.",
+      "description": "Spans accepted vs refused by the OTLP receiver, per second. Metrics and logs have counters of their own, which are not shown. Refused > 0 = the memory_limiter is shedding load or the receiver is rejecting. Emitted once spans arrive on 4317/4318.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -3766,7 +3767,7 @@
         "type": "prometheus",
         "uid": "${prometheus_datasource}"
       },
-      "description": "Full distribution of batch sizes leaving the exporter send queue. If distribution is shifted lower than the processor heatmap (left), the queue is flushing early under pressure. Matching distributions = healthy. Populates once OTLP traffic flows.",
+      "description": "Full distribution of batch sizes leaving the exporter send queue. If distribution is shifted lower than the processor heatmap (left), the queue is flushing early under pressure. Matching distributions = healthy. Only exporters that batch report it: those with a batch block in their sending_queue, which is off by default.",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -4285,7 +4286,7 @@
             "uid": "${loki_datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (level) (count_over_time({service_name=\"alloy\", cluster_name=~\"$cluster_name\"} | logfmt [$interval]))",
+          "expr": "sum by (level) (rate({service_name=\"alloy\", cluster_name=~\"$cluster_name\"} | logfmt [$interval]))",
           "legendFormat": "{{level}}",
           "refId": "A",
           "direction": "backward",

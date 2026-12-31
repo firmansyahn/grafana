@@ -1,5 +1,6 @@
 # self-monitor -- recording rules over Alloy's own metrics, the ones
-# alloy/modules/self_monitor.alloy ships. There are no alerts here.
+# alloy/modules/self_monitor.alloy ships. The alerts are in
+# self-monitor-alerts.yaml.
 #
 # Each rule stores the 5-minute rate of one histogram's buckets as
 # <histogram>_bucket:rate5m. The Alloy / Collector Health dashboard
@@ -50,7 +51,9 @@ spec:
         - record: prometheus_remote_storage_sent_batch_duration_seconds_bucket:rate5m
           expr: sum by (le, instance, cluster_name, job) (rate(prometheus_remote_storage_sent_batch_duration_seconds_bucket{job="integrations/self"}[5m]))
 
-        # OTLP: batch sizes leaving the batch processor and the exporter queue.
+        # OTLP: batch sizes leaving the batch processor and the exporter queue. Only
+        # an exporter that batches (a batch block in its sending_queue) reports the
+        # second.
         - record: otelcol_processor_batch_batch_send_size_bucket:rate5m
           expr: sum by (le, instance, cluster_name, job) (rate(otelcol_processor_batch_batch_send_size_bucket{job="integrations/self"}[5m]))
         - record: otelcol_exporter_queue_batch_send_size_bucket:rate5m

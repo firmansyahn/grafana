@@ -109,7 +109,7 @@ mimirtool rules load postgres-metrics.rules.yaml --address=<mimir> --id=<tenant>
 
 Add `--user` and `--key` when Mimir sits behind basic auth. The rules have to land in the tenant the metrics are written to, and the tenant's Alertmanager needs a route that delivers them. The alerting rules select by metric name, not by job, so they also cover the same software scraped some other way. The header of each file explains its labels and thresholds.
 
-`host-metrics`, `kubernetes` and `self-monitor-alerts` cover every cluster and host that writes to the tenant, so load them once per tenant, or in each cluster with `k8s_alerts.metrics_scoped`. Their alerts carry a `component` label (`host`, `kubernetes` or `alloy`) to route on. `self-monitor-alerts`, and the certificate and etcd rules in `kubernetes`, do select by job: the one the module sets.
+`host-metrics`, `kubernetes`, `self-monitor` and `self-monitor-alerts` cover every cluster and host that writes to the tenant, so load them once per tenant, or in each cluster with `k8s_alerts.metrics_scoped`. Their alerts carry a `component` label (`host`, `kubernetes` or `alloy`) to route on. `self-monitor`, `self-monitor-alerts`, and the certificate and etcd rules in `kubernetes`, do select by job: the one the module sets.
 
 ## Dashboards
 
