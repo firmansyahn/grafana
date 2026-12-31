@@ -119,7 +119,29 @@ tests:
         values: 0+18x30
       - series: node_pressure_memory_stalled_seconds_total{instance="n3"}
         values: 0+1x30
+      # Pages read back per minute: 9000 is 150 a second.
+      - series: node_vmstat_pgmajfault{instance="n1"}
+        values: 0+9000x30
+      # 70 a second all the time: a busy host that copes.
+      - series: node_vmstat_pgmajfault{instance="n2"}
+        values: 0+4200x30
+      # 500 a second for four minutes, such as a large program starting.
+      - series: node_vmstat_pgmajfault{instance="n3"}
+        values: 0x9 30000+30000x3 120000x17
     alert_rule_test:
+      - eval_time: 13m
+        alertname: HostMemoryThrashing
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: HostMemoryThrashing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: host
+              instance: n1
+            exp_annotations:
+              description: Memory is so short that the kernel drops parts of running programs and has to read them back from disk, over and over. Everything on the host slows down, and the disk is busy with it. Free memory, move work to another host, or give this one more memory. If plenty of memory is available, a program is reading large memory-mapped files instead.
+              summary: n1 reads 150 memory pages a second back from disk
       - eval_time: 14m
         alertname: HostMemoryLow
         exp_alerts: []
@@ -434,7 +456,7 @@ tests:
               component: host
               instance: n1
             exp_annotations:
-              description: For 30 minutes, everything on the host has waited for a disk over 30% of the time. The disk is overloaded or failing, or memory is so short that the kernel keeps reading back what it dropped (see HostMemoryStalled). On a control-plane node this makes etcd lose its leader.
+              description: For 30 minutes, everything on the host has waited for a disk over 30% of the time. The disk is overloaded or failing, or memory is so short that the kernel keeps reading back what it dropped (see HostMemoryThrashing). On a control-plane node this makes etcd lose its leader.
               summary: n1 is stalled on its disks 40% of the time
       - eval_time: 65m
         alertname: HostNetworkErrors

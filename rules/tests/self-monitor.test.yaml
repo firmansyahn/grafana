@@ -1,0 +1,96 @@
+# Unit tests for self-monitor.yaml. Run them with rules/test.sh: promtool reads
+# plain rule files, not PrometheusRules, so the script writes the groups out as
+# self-monitor.rules.yaml beside a copy of this file.
+#
+# Every rule has a case. A counter that rises by 60 a minute has a rate of 1.
+rule_files:
+  - self-monitor.rules.yaml
+evaluation_interval: 1m
+tests:
+  - name: sums over dropped labels, keeps buckets, instances and clusters apart, ignores other jobs
+    interval: 1m
+    input_series:
+      - series: alloy_component_evaluation_seconds_bucket{job="integrations/self", cluster_name="c1", instance="n1", controller_id="", le="0.1"}
+        values: 0+60x15
+      - series: alloy_component_evaluation_seconds_bucket{job="integrations/self", cluster_name="c1", instance="n1", controller_id="host_metrics.unix.node", le="0.1"}
+        values: 0+120x15
+      - series: alloy_component_evaluation_seconds_bucket{job="integrations/self", cluster_name="c1", instance="n1", controller_id="", le="+Inf"}
+        values: 0+240x15
+      - series: alloy_component_evaluation_seconds_bucket{job="integrations/self", cluster_name="c1", instance="n2", controller_id="", le="0.1"}
+        values: 0+300x15
+      # Same instance name in another cluster: its own series.
+      - series: alloy_component_evaluation_seconds_bucket{job="integrations/self", cluster_name="c2", instance="n1", controller_id="", le="0.1"}
+        values: 0+360x15
+      # Not Alloy's own scrape: must not be recorded.
+      - series: alloy_component_evaluation_seconds_bucket{job="other", cluster_name="c1", instance="n1", controller_id="", le="0.1"}
+        values: 0+600x15
+    promql_expr_test:
+      - expr: alloy_component_evaluation_seconds_bucket:rate5m
+        eval_time: 10m
+        exp_samples:
+          - labels: alloy_component_evaluation_seconds_bucket:rate5m{job="integrations/self", cluster_name="c1", instance="n1", le="0.1"}
+            value: 3
+          - labels: alloy_component_evaluation_seconds_bucket:rate5m{job="integrations/self", cluster_name="c1", instance="n1", le="+Inf"}
+            value: 4
+          - labels: alloy_component_evaluation_seconds_bucket:rate5m{job="integrations/self", cluster_name="c1", instance="n2", le="0.1"}
+            value: 5
+          - labels: alloy_component_evaluation_seconds_bucket:rate5m{job="integrations/self", cluster_name="c2", instance="n1", le="0.1"}
+            value: 6
+
+  - name: the other rules read the histogram they are named after
+    interval: 1m
+    input_series:
+      - series: alloy_component_dependencies_wait_seconds_bucket{job="integrations/self", cluster_name="c1", instance="n1", controller_id="", le="0.1"}
+        values: 0+60x15
+      - series: cluster_node_update_duration_seconds_bucket{job="integrations/self", cluster_name="c1", instance="n1", le="0.1"}
+        values: 0+120x15
+      - series: prometheus_remote_storage_sent_batch_duration_seconds_bucket{job="integrations/self", cluster_name="c1", instance="n1", url="https://a", le="0.1"}
+        values: 0+60x15
+      - series: prometheus_remote_storage_sent_batch_duration_seconds_bucket{job="integrations/self", cluster_name="c1", instance="n1", url="https://b", le="0.1"}
+        values: 0+120x15
+      - series: otelcol_processor_batch_batch_send_size_bucket{job="integrations/self", cluster_name="c1", instance="n1", le="100"}
+        values: 0+240x15
+      - series: otelcol_exporter_queue_batch_send_size_bucket{job="integrations/self", cluster_name="c1", instance="n1", le="100"}
+        values: 0+300x15
+      - series: loki_write_entry_propagation_latency_seconds_bucket{job="integrations/self", cluster_name="c1", instance="n1", le="1"}
+        values: 0+360x15
+      - series: loki_write_request_duration_seconds_bucket{job="integrations/self", cluster_name="c1", instance="n1", status_code="204", le="1"}
+        values: 0+360x15
+      - series: loki_write_request_duration_seconds_bucket{job="integrations/self", cluster_name="c1", instance="n1", status_code="429", le="1"}
+        values: 0+60x15
+    promql_expr_test:
+      - expr: alloy_component_dependencies_wait_seconds_bucket:rate5m
+        eval_time: 10m
+        exp_samples:
+          - labels: alloy_component_dependencies_wait_seconds_bucket:rate5m{job="integrations/self", cluster_name="c1", instance="n1", le="0.1"}
+            value: 1
+      - expr: cluster_node_update_duration_seconds_bucket:rate5m
+        eval_time: 10m
+        exp_samples:
+          - labels: cluster_node_update_duration_seconds_bucket:rate5m{job="integrations/self", cluster_name="c1", instance="n1", le="0.1"}
+            value: 2
+      - expr: prometheus_remote_storage_sent_batch_duration_seconds_bucket:rate5m
+        eval_time: 10m
+        exp_samples:
+          - labels: prometheus_remote_storage_sent_batch_duration_seconds_bucket:rate5m{job="integrations/self", cluster_name="c1", instance="n1", le="0.1"}
+            value: 3
+      - expr: otelcol_processor_batch_batch_send_size_bucket:rate5m
+        eval_time: 10m
+        exp_samples:
+          - labels: otelcol_processor_batch_batch_send_size_bucket:rate5m{job="integrations/self", cluster_name="c1", instance="n1", le="100"}
+            value: 4
+      - expr: otelcol_exporter_queue_batch_send_size_bucket:rate5m
+        eval_time: 10m
+        exp_samples:
+          - labels: otelcol_exporter_queue_batch_send_size_bucket:rate5m{job="integrations/self", cluster_name="c1", instance="n1", le="100"}
+            value: 5
+      - expr: loki_write_entry_propagation_latency_seconds_bucket:rate5m
+        eval_time: 10m
+        exp_samples:
+          - labels: loki_write_entry_propagation_latency_seconds_bucket:rate5m{job="integrations/self", cluster_name="c1", instance="n1", le="1"}
+            value: 6
+      - expr: loki_write_request_duration_seconds_bucket:rate5m
+        eval_time: 10m
+        exp_samples:
+          - labels: loki_write_request_duration_seconds_bucket:rate5m{job="integrations/self", cluster_name="c1", instance="n1", le="1"}
+            value: 7
