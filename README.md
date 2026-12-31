@@ -4,7 +4,7 @@ Grafana Alloy modules, alerting rules and Grafana dashboards for monitoring Kube
 
 ```
 alloy/modules/   Alloy modules, one file per module, each a set of declare blocks
-rules/           alerting rules as Prometheus Operator PrometheusRules, with unit tests
+rules/           alerting and recording rules as Prometheus Operator PrometheusRules, with unit tests
 dashboards/      Grafana dashboards for what the modules collect
 ```
 
@@ -88,7 +88,7 @@ The modules are written for Alloy v1.19.2 and later, and checked against v1.19.2
 - **Unused series.** `host_metrics.kubelet` and `self_monitor` leave out series that dashboards and alerts don't read, which is more than half of what a kubelet and Alloy expose. The module headers say which. `drop_unused = false` and `metrics_drop_unused = false` ship everything.
 - **Structured metadata.** `host_logs`, `k8s_pod_logs_file`, `k8s_podlogs` and `k8s_events` keep high-cardinality fields (pid, pod, object name) as Loki structured metadata instead of labels. That needs Loki with `allow_structured_metadata: true` (TSDB index, schema v13).
 
-## Alerting rules
+## Alerting and recording rules
 
 | File | Covers |
 |---|---|
@@ -97,6 +97,7 @@ The modules are written for Alloy v1.19.2 and later, and checked against v1.19.2
 | [`rules/self-monitor-alerts.yaml`](rules/self-monitor-alerts.yaml) | Alloy itself, as `self_monitor` collects it: an Alloy that stopped, a config it cannot load, and metrics, logs or OTLP data it loses |
 | [`rules/postgres-metrics.yaml`](rules/postgres-metrics.yaml) | Patroni, etcd, HAProxy, PgBouncer and PostgreSQL, as `postgres_metrics` collects them |
 | [`rules/mongodb-metrics.yaml`](rules/mongodb-metrics.yaml) | MongoDB processes, replica sets and sharding, as `mongodb_metrics` collects them |
+| [`rules/self-monitor.yaml`](rules/self-monitor.yaml) | Alloy itself, as `self_monitor` collects it. Recording rules only, for the Alloy / Collector Health dashboard |
 
 All are Prometheus Operator `PrometheusRule`s. In a namespace that `k8s_alerts.metrics` watches, they are synced into that tenant's Mimir ruler. Without Kubernetes, load the groups with mimirtool:
 
@@ -106,7 +107,7 @@ yq '{"namespace": .metadata.name, "groups": .spec.groups}' \
 mimirtool rules load postgres-metrics.rules.yaml --address=<mimir> --id=<tenant>
 ```
 
-Add `--user` and `--key` when Mimir sits behind basic auth. The rules have to land in the tenant the metrics are written to, and the tenant's Alertmanager needs a route that delivers them. The rules select by metric name, not by job, so they also cover the same software scraped some other way. The header of each file explains its labels and thresholds.
+Add `--user` and `--key` when Mimir sits behind basic auth. The rules have to land in the tenant the metrics are written to, and the tenant's Alertmanager needs a route that delivers them. The alerting rules select by metric name, not by job, so they also cover the same software scraped some other way. The header of each file explains its labels and thresholds.
 
 `host-metrics`, `kubernetes` and `self-monitor-alerts` cover every cluster and host that writes to the tenant, so load them once per tenant, or in each cluster with `k8s_alerts.metrics_scoped`. Their alerts carry a `component` label (`host`, `kubernetes` or `alloy`) to route on. `self-monitor-alerts`, and the certificate and etcd rules in `kubernetes`, do select by job: the one the module sets.
 
@@ -118,8 +119,9 @@ Add `--user` and `--key` when Mimir sits behind basic auth. The rules have to la
 | [Host Logs](dashboards/host-logs.json) | `host-logs` | `host_logs`: log volume, the noisiest sources, access and privilege events, and the log stream |
 | [Patroni](dashboards/patroni.json) | `patroni` | `postgres_metrics.patroni`: members, roles, replication, DCS and maintenance state |
 | [MongoDB](dashboards/mongodb.json) | `mongodb` | `mongodb_metrics`: processes, replication, operations, connections, cache, databases and sharding |
+| [Alloy / Collector Health](dashboards/alloy-health.json) | `alloy-collector-health` | `self_monitor`: Alloy's own config loads, component health, resources, clustering, remote_write, OTLP and log delivery |
 
-Import the JSON through **Dashboards → New → Import** or file provisioning. Each dashboard has a `datasource` variable, so pick your Mimir or Loki data source after importing.
+Import the JSON through **Dashboards → New → Import** or file provisioning. Each dashboard has a `datasource` variable, so pick your Mimir or Loki data source after importing. Alloy / Collector Health needs both: pick them in `prometheus_datasource` and `loki_datasource`. Its heatmaps and its Loki write latency panel are empty until [`rules/self-monitor.yaml`](rules/self-monitor.yaml) is loaded.
 
 ## Development
 

@@ -1,0 +1,64 @@
+# self-monitor -- recording rules over Alloy's own metrics, the ones
+# alloy/modules/self_monitor.alloy ships. There are no alerts here.
+#
+# Each rule stores the 5-minute rate of one histogram's buckets as
+# <histogram>_bucket:rate5m. The Alloy / Collector Health dashboard
+# (dashboards/alloy-health.json) draws its heatmaps and its Loki write latency
+# from these series, so without the rules those panels are empty.
+#
+# A Prometheus Operator PrometheusRule. Applied to a tenant's namespace, it is
+# synced into that tenant's Mimir ruler by alloy/modules/k8s_alerts.alloy (it
+# has no grafana.com/rules-type label, so it goes to Mimir only). It has to land
+# in the tenant self_monitor writes to. Without Kubernetes, load the same groups
+# with mimirtool, as the README shows for the alerting rules.
+#
+# Shared tenants. The ruler evaluates a rule over the whole tenant, and one copy
+# of these already covers every cluster in it, because they keep cluster_name.
+# So either load them once per tenant, or let each cluster sync its own copy
+# with k8s_alert.metrics_scoped, which limits the copy to that cluster. Synced
+# by several clusters with k8s_alert.metrics, every copy records the same
+# series again.
+#
+# Labels. The rules keep le, instance, cluster_name and job and sum over the
+# rest, such as controller_id, component_id, url and status_code. That is what
+# makes them cheaper to query than the raw buckets.
+#
+# Checked with promtool check rules, and promtool test rules with a case for
+# every rule. The tests are in tests/self-monitor.test.yaml; rules/test.sh runs
+# both.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: self-monitor
+spec:
+  groups:
+    - name: self-monitor.recording
+      rules:
+        # Controller: how long components take to evaluate, and how long they
+        # wait for the components they depend on.
+        - record: alloy_component_evaluation_seconds_bucket:rate5m
+          expr: sum by (le, instance, cluster_name, job) (rate(alloy_component_evaluation_seconds_bucket{job="integrations/self"}[5m]))
+        - record: alloy_component_dependencies_wait_seconds_bucket:rate5m
+          expr: sum by (le, instance, cluster_name, job) (rate(alloy_component_dependencies_wait_seconds_bucket{job="integrations/self"}[5m]))
+
+        # Clustering: how long a node takes to apply a membership change. Flat
+        # at 0 while the cluster is stable.
+        - record: cluster_node_update_duration_seconds_bucket:rate5m
+          expr: sum by (le, instance, cluster_name, job) (rate(cluster_node_update_duration_seconds_bucket{job="integrations/self"}[5m]))
+
+        # Metrics: how long remote_write takes to send a batch.
+        - record: prometheus_remote_storage_sent_batch_duration_seconds_bucket:rate5m
+          expr: sum by (le, instance, cluster_name, job) (rate(prometheus_remote_storage_sent_batch_duration_seconds_bucket{job="integrations/self"}[5m]))
+
+        # OTLP: batch sizes leaving the batch processor and the exporter queue.
+        - record: otelcol_processor_batch_batch_send_size_bucket:rate5m
+          expr: sum by (le, instance, cluster_name, job) (rate(otelcol_processor_batch_batch_send_size_bucket{job="integrations/self"}[5m]))
+        - record: otelcol_exporter_queue_batch_send_size_bucket:rate5m
+          expr: sum by (le, instance, cluster_name, job) (rate(otelcol_exporter_queue_batch_send_size_bucket{job="integrations/self"}[5m]))
+
+        # Logs: how old an entry is when Loki accepts it, and how long a push
+        # request takes.
+        - record: loki_write_entry_propagation_latency_seconds_bucket:rate5m
+          expr: sum by (le, instance, cluster_name, job) (rate(loki_write_entry_propagation_latency_seconds_bucket{job="integrations/self"}[5m]))
+        - record: loki_write_request_duration_seconds_bucket:rate5m
+          expr: sum by (le, instance, cluster_name, job) (rate(loki_write_request_duration_seconds_bucket{job="integrations/self"}[5m]))

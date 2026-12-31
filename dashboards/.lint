@@ -22,3 +22,19 @@ exclusions:
       $instance.
   uneditable-dashboard:
     reason: Kept editable so an imported copy can be adjusted in Grafana.
+  target-rate-interval-rule:
+    reason: The reader picks the rate window with this dashboard's Interval variable.
+    entries:
+      - dashboard: Alloy / Collector Health
+  target-logql-auto-rule:
+    reason: Uses the same Interval variable as the metric panels.
+    entries:
+      - dashboard: Alloy / Collector Health
+        panel: Self-Log Volume by Level
+  target-promql-rule:
+    reason: >-
+      This panel queries Loki. In a dashboard that also has a Prometheus data
+      source, the linter parses LogQL as PromQL too.
+    entries:
+      - dashboard: Alloy / Collector Health
+        panel: Self-Log Volume by Level
