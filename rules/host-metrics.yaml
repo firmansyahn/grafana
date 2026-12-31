@@ -152,6 +152,30 @@ spec:
               cache and read it back, and that gets worse until the host stops
               answering. Free memory or give the host more before it does.
 
+        # Major page faults: a program needed memory that had to be read from disk
+        # first. A host without swap that runs short drops pages of its running
+        # programs and reads them back moments later, over and over. HostMemoryLow
+        # can miss that, because a fifth of the memory may still count as
+        # available, and HostMemoryStalled is slower: on one host it took 37 minutes
+        # longer. A slow disk allows only a few hundred faults a second, so the node
+        # mixin's threshold of 500 would not fire there. A large read-ahead makes it
+        # worse. Linux 6.17 and later give some virtual disks 8 MB, and one fault
+        # then reads most of a megabyte.
+        - alert: HostMemoryThrashing
+          expr: rate(node_vmstat_pgmajfault[5m]) > 100
+          for: 10m
+          labels:
+            severity: warning
+            component: host
+          annotations:
+            summary: "{{ $labels.instance }} reads {{ $value | humanize }} memory pages a second back from disk"
+            description: >-
+              Memory is so short that the kernel drops parts of running programs and
+              has to read them back from disk, over and over. Everything on the host
+              slows down, and the disk is busy with it. Free memory, move work to
+              another host, or give this one more memory. If plenty of memory is
+              available, a program is reading large memory-mapped files instead.
+
         # Counts every OOM kill, including that of a container or service over
         # its own limit. Not for Kubernetes nodes: there KubeContainerOOMKilled
         # reports it, and names the container.
@@ -321,7 +345,7 @@ spec:
               For 30 minutes, everything on the host has waited for a disk over 30%
               of the time. The disk is overloaded or failing, or memory is so short
               that the kernel keeps reading back what it dropped (see
-              HostMemoryStalled). On a control-plane node this makes etcd lose its
+              HostMemoryThrashing). On a control-plane node this makes etcd lose its
               leader.
 
     - name: host-metrics.network
